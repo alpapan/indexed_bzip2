@@ -666,17 +666,6 @@ or_else( const std::optional<T>& value,
 }  // namespace optional
 
 
-// NOLINTBEGIN(cppcoreguidelines-macro-usage)
-#if defined( __GNUC__ )
-    #define LIKELY( x ) ( __builtin_expect( static_cast<bool>( x ), 1 ) )
-    #define UNLIKELY( x ) ( __builtin_expect( static_cast<bool>( x ), 0 ) )
-#else
-    #define LIKELY( x ) ( x )
-    #define UNLIKELY( x ) ( x )
-#endif
-// NOLINTEND(cppcoreguidelines-macro-usage)
-
-
 /**
  * This should compile to a single load on modern compilers instead of a function call. Test e.g. on godbolt.org.
  * Note that we cannot use reinterpret_cast from char* to uint64_t* because it would result in unedefined behavior
