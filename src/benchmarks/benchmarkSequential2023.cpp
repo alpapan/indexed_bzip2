@@ -107,11 +107,13 @@ benchmarkBitReader( const std::vector<char>& data,
     uint64_t sum = 0;
     try {
         /* Without unrolling ~1.4 GB/s and with unrolling ~1.8 GB/s! */
+    #if defined( __GNUC__ ) || defined( __clang__ )
         #pragma GCC unroll 4
+    #endif
         while ( true ) {
             sum += bitReader.read( nBits );
         }
-    } catch ( const typename gzip::BitReader::EndOfFileReached& ) {
+    } catch ( const EndOfFileReached& ) {
         /* Ignore EOF exception. Checking for it in each loop is expensive! */
     }
 
@@ -433,7 +435,7 @@ findDeflateBlocksRapidgzip( const std::vector<char>& buffer )
             }
 
             ++count;
-        } catch ( const gzip::BitReader::EndOfFileReached& ) {
+        } catch ( const EndOfFileReached& ) {
             break;
         }
     }
@@ -504,7 +506,7 @@ findDeflateBlocksRapidgzipLUT( const std::vector<char>& buffer )
             }
 
             ++count;
-        } catch ( const gzip::BitReader::EndOfFileReached& ) {
+        } catch ( const EndOfFileReached& ) {
             break;
         }
 
@@ -922,9 +924,9 @@ benchmarkApplyWindow( const std::vector<uint16_t>& data,
     decoded.append( toAppend );
 
     const auto t0 = now();
-    decoded.applyWindow( { window.data(), window.size() } );
+    decoded.replaceMarkers( { window.data(), window.size() } );
     const auto [buffer, size] = *DecodedData::Iterator( decoded );
-    const auto checksum = reinterpret_cast<const uint8_t*>( buffer )[ size / 2];
+    const auto checksum = reinterpret_cast<const uint8_t*>( buffer )[size / 2];
 
     return { duration( t0 ), checksum };
 }
@@ -939,7 +941,7 @@ benchmarkApplyWindow()
     for ( auto& x : data ) {
         do {
             x = static_cast<uint16_t>( rand() );
-        } while ( ( x > std::numeric_limits<uint8_t>::max() ) && ( x < rapidgzip::deflate::MAX_WINDOW_SIZE ) );
+        } while ( !std::in_range<uint8_t>( x ) && ( x < rapidgzip::deflate::MAX_WINDOW_SIZE ) );
     }
     std::vector<uint8_t> window( 32_Ki );
     for ( auto& x : window ) {
@@ -967,7 +969,7 @@ benchmarkWrite( const std::string&       filePath,
 {
     /* ftruncate( fd, 0 ) is not sufficient!!! At least not without closing and reopening the file it seems!
      * It will still yield the same results as a preallocated file! */
-    if ( fileExists( filePath ) ) {
+    if ( std::filesystem::exists( filePath ) ) {
         std::filesystem::remove( filePath );
     }
     unique_file_descriptor ufd( ::open( filePath.c_str(), O_WRONLY | O_CREAT, S_IRUSR | S_IWUSR ) );
@@ -1006,7 +1008,7 @@ benchmarkWrite()
 
     std::cout << "[Write to File] Output bandwidth : " << formatBandwidth( times, data.size() ) << "\n";
 
-    if ( fileExists( filePath ) ) {
+    if ( std::filesystem::exists( filePath ) ) {
         std::filesystem::remove( filePath );
     }
 }

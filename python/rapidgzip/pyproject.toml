@@ -31,7 +31,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rapidgzip"
-version = "0.16.0"
+version = "0.17.0"
 description = "Parallel random access to gzip files"
 authors = [{name = "Maximilian Knespel", email = "mxmlnknp@gmail.com"}]
 license = {text = "MIT"}
@@ -45,15 +45,11 @@ classifiers = [
     "Operating System :: Unix",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.6",
-    "Programming Language :: Python :: 3.7",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: C++",
     "Topic :: Software Development :: Libraries",
     "Topic :: Software Development :: Libraries :: Python Modules",
@@ -61,7 +57,7 @@ classifiers = [
     "Topic :: System :: Archiving :: Compression",
 ]
 urls = {Homepage = "https://github.com/mxmlnkn/rapidgzip"}
-requires-python = ">= 3.9"
+requires-python = ">= 3.11"
 
 [project.readme]
 file = "README.md"
@@ -69,6 +65,18 @@ content-type = "text/markdown"
 
 [project.scripts]
 rapidgzip = "rapidgzip:cli"
+
+[dependency-groups]
+# Python-level dependencies for building and running the test suite. The package build requirements
+# (setuptools, wheel, cython) still come from [build-system] inside the isolated build environment.
+test = [
+    "build",
+    "cython ~= 3.0",
+    "numpy",
+    "pytest",
+    "setuptools",
+    "twine",
+]
 
 [tool.setuptools]
 py-modules = ["rapidgzip"]

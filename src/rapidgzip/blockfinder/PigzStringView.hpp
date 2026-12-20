@@ -41,15 +41,17 @@ public:
 
 public:
     explicit
-    PigzStringView( UniqueFileReader fileReader ) :
+    PigzStringView( UniqueFileReader fileReader,
+                    const size_t     readSize = BUFFER_SIZE ) :
         m_fileReader( std::move( fileReader ) ),
-        m_fileSize( m_fileReader->size() )
+        m_fileSize( m_fileReader->size() ),
+        m_readSize( std::clamp( readSize, size_t( 1 ), BUFFER_SIZE ) )
     {}
 
     /**
      * @return offset of deflate block in bits (not the gzip stream offset!).
      */
-    [[nodiscard]] size_t
+    [[nodiscard]] std::optional<uint64_t>
     find() override
     {
         while ( m_blockOffsets.empty() && !m_fileReader->eof() && !m_fileReader->fail() && !m_fileReader->closed() ) {
@@ -61,7 +63,7 @@ public:
         }
 
         if ( m_blockOffsets.empty() ) {
-            return std::numeric_limits<std::size_t>::max();
+            return std::nullopt;
         }
 
         m_lastReturnedBlockOffset = m_blockOffsets.back() * CHAR_BIT;
@@ -72,7 +74,7 @@ public:
 private:
     void
     findBlockOffsets( const std::string_view& stringView,
-                      std::size_t             offset )
+                      uintmax_t               offset )
     {
         for ( auto position = stringView.find( EMPTY_DEFLATE_BLOCK.data(), 0, EMPTY_DEFLATE_BLOCK.size() );
               position != std::string_view::npos;
@@ -85,7 +87,7 @@ private:
                 const auto totalOffset = offset + position + EMPTY_DEFLATE_BLOCK.size();
                 auto fileSize = m_fileSize ? m_fileSize : m_fileReader->size();
                 if ( !fileSize || ( totalOffset < *fileSize ) ) {
-                    m_blockOffsets.push_back( totalOffset );
+                    m_blockOffsets.push_back( static_cast<uint64_t>( totalOffset ) );
                 }
             }
         }
@@ -104,21 +106,25 @@ private:
 
         if ( checkBoundary ) {
             boundaryBufferSize = std::min( m_bufferSize, nBytesToRetain );
+            const auto boundaryStart = m_bufferSize - boundaryBufferSize;
             for ( std::size_t i = 0; i < boundaryBufferSize; ++i ) {
-                boundaryBuffer[i] = m_buffer[i + ( m_bufferSize - nBytesToRetain )];
+                boundaryBuffer[i] = m_buffer[boundaryStart + i];
             }
         }
 
         /* Always read chunks of BUFFER_SIZE in order to have aligned I/O and memory accesses. */
         const auto bufferOffset = m_fileReader->tell();
         const auto boundaryBufferOffset = bufferOffset - boundaryBufferSize;
-        m_bufferSize = m_fileReader->read( m_buffer.data(), BUFFER_SIZE );
+        m_bufferSize = m_fileReader->read( m_buffer.data(), m_readSize );
 
         if ( checkBoundary ) {
-            boundaryBufferSize += std::min( nBytesToRetain, m_bufferSize );
-            for ( std::size_t i = 0; i < std::min( nBytesToRetain, m_bufferSize ); ++i ) {
-                boundaryBuffer[nBytesToRetain + i] = m_buffer[i];
+            const auto nNewBytes = std::min( nBytesToRetain, m_bufferSize );
+            /* Append the new bytes directly after the retained previous bytes so that the view is contiguous
+             * even when the previous read returned fewer than nBytesToRetain bytes. */
+            for ( std::size_t i = 0; i < nNewBytes; ++i ) {
+                boundaryBuffer[boundaryBufferSize + i] = m_buffer[i];
             }
+            boundaryBufferSize += nNewBytes;
 
             findBlockOffsets( { boundaryBuffer.data(), boundaryBufferSize }, boundaryBufferOffset );
         }
@@ -129,7 +135,7 @@ private:
     void
     findFirstBlock()
     {
-        #if 0
+    #if 0
         /**
          * @todo This requires the buffer to be larger than the first gzip header may be.
          * Theoretically, the user could store arbitrary amount of data in the zero-terminated file name
@@ -138,17 +144,17 @@ private:
          */
         gzip::BitReader bitReader( m_fileReader->clone() );
 
-        #else
+    #else
 
         BufferedFileReader::AlignedBuffer buffer( BUFFER_SIZE );
         buffer.resize( m_fileReader->read( buffer.data(), buffer.size() ) );
         gzip::BitReader bitReader( std::make_unique<BufferedFileReader>( std::move( buffer ) ) );
 
-        #endif
+    #endif
 
         if ( ( rapidgzip::gzip::checkHeader( bitReader ) == rapidgzip::Error::NONE )
              && ( bitReader.tell() % CHAR_BIT == 0 ) ) {
-            m_blockOffsets.push_back( bitReader.tell() / CHAR_BIT );
+            m_blockOffsets.push_back( static_cast<uint64_t>( bitReader.tell() / CHAR_BIT ) );
             /* Do not seek directly to one byte after the found offset in order to keep I/O aligned. */
             m_fileReader->seekTo( 0 );
             m_bufferSize = 0;
@@ -163,14 +169,15 @@ private:
 
 private:
     const UniqueFileReader m_fileReader;
-    const std::optional<std::size_t> m_fileSize;
+    const std::optional<uintmax_t> m_fileSize;
 
     alignas( 64 ) std::array<char, BUFFER_SIZE> m_buffer{};
     size_t m_bufferSize{ 0 };
+    const size_t m_readSize;
 
     bool foundFirstBlock{ false };
-    std::vector<std::size_t> m_blockOffsets;
-    std::size_t m_lastReturnedBlockOffset{ 0 };
+    std::vector<uint64_t> m_blockOffsets;
+    uint64_t m_lastReturnedBlockOffset{ 0 };
 
     static constexpr std::string_view EMPTY_DEFLATE_BLOCK{
         "\0\0\xFF\xFF", 4  /* required or else strlen is used resulting in zero */

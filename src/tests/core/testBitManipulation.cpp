@@ -1,3 +1,4 @@
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
@@ -15,6 +16,30 @@ testByteSwap()
     REQUIRE_EQUAL( byteSwap( uint16_t( 0xABCD ) ), 0xCDABU );
     REQUIRE_EQUAL( byteSwap( uint32_t( 0xABCDEF01 ) ), 0x01EFCDABUL );
     REQUIRE_EQUAL( byteSwap( uint64_t( 0xABCDEF01'23456789 ) ), 0x89674523'01EFCDABULL );
+}
+
+
+void
+testTrailingZeroCount()
+{
+    for ( int i = 0; i < 32; ++i ) {
+        REQUIRE_EQUAL( std::countr_zero( 1U << i ), i );
+    }
+    REQUIRE_EQUAL( std::countr_zero( 0x8000'0000U ), 31 );
+    REQUIRE_EQUAL( std::countr_zero( 0xFFFF'FFFFU ), 0 );
+    REQUIRE_EQUAL( std::countr_zero( 0U ), 32 );
+}
+
+
+void
+testLowestSetBit()
+{
+    for ( int i = 0; i < 64; ++i ) {
+        REQUIRE_EQUAL( std::countr_zero( uint64_t( 1 ) << i ), i );
+    }
+    REQUIRE_EQUAL( std::countr_zero( 0x8000'0000'0000'0000ULL ), 63 );
+    REQUIRE_EQUAL( std::countr_zero( 0xFFFF'FFFF'FFFF'FFFFULL ), 0 );
+    REQUIRE_EQUAL( std::countr_zero( uint64_t( 0 ) ), 64 );
 }
 
 
@@ -264,8 +289,9 @@ testRequiredBits()
 int
 main()
 {
-    REQUIRE( isLittleEndian() );
     testByteSwap();
+    testTrailingZeroCount();
+    testLowestSetBit();
     testBitReversing();
     testLowestBitsSet();
     testHighestBitsSet();

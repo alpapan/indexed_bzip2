@@ -1,6 +1,5 @@
 Checks: |
     bugprone-*,
-    -bugprone-exception-escape,
     -bugprone-easily-swappable-parameters,
     -bugprone-empty-catch,
     # Too many false positives. Cannot handle early exits and of course not long-range logic.
@@ -17,7 +16,7 @@ Checks: |
     -cppcoreguidelines-avoid-do-while,
     -cppcoreguidelines-avoid-magic-numbers,
     # Explicitly capturing 'this' only works with C++20!
-    -cppcoreguidelines-misleading-capture-default-by-value.
+    -cppcoreguidelines-misleading-capture-default-by-value,
     -cppcoreguidelines-pro-bounds-pointer-arithmetic,
     -cppcoreguidelines-pro-bounds-array-to-pointer-decay,
     -cppcoreguidelines-pro-bounds-constant-array-index,
@@ -49,6 +48,8 @@ Checks: |
     -readability-function-cognitive-complexity,
     -readability-identifier-length,
     -readability-magic-numbers,
+    # Operator precedence is basic knowledge; the suggestions are mostly noise.
+    -readability-math-missing-parentheses,
     # Why?! _KiB makes perfect sense, or "_s" for seconds, and so on.
     -readability-uppercase-literal-suffix,
     -readability-use-anyofallof,
@@ -57,6 +58,8 @@ Checks: |
     -readability-redundant-member-init
 
 CheckOptions:
+  - key:   bugprone-exception-escape.CheckMain
+    value: 'false'
   # Does not work sufficiently, especially for rapidgzip.hpp, which should be used instead of direct includes.
   - key:   misc-include-cleaner.IgnoreHeaders
     value: '.*'

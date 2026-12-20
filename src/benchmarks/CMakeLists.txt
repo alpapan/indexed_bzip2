@@ -65,6 +65,41 @@ add_executable(benchmarkInflate)
 target_sources(benchmarkInflate PRIVATE ${CMAKE_CURRENT_LIST_DIR}/benchmarkInflate.cpp)
 target_link_libraries(benchmarkInflate PRIVATE librapidgzip)
 
+add_executable(benchmarkByteSwap)
+target_sources(benchmarkByteSwap PRIVATE ${CMAKE_CURRENT_LIST_DIR}/benchmarkByteSwap.cpp)
+target_link_libraries(benchmarkByteSwap PRIVATE core)
+
+add_executable(benchmarkBzip2)
+target_sources(benchmarkBzip2 PRIVATE ${CMAKE_CURRENT_LIST_DIR}/benchmarkBzip2.cpp)
+target_link_libraries(benchmarkBzip2 PRIVATE indexed_bzip2_parallel)
+
+add_executable(benchmarkBzip2CRC)
+target_sources(benchmarkBzip2CRC PRIVATE ${CMAKE_CURRENT_LIST_DIR}/benchmarkBzip2CRC.cpp)
+target_link_libraries(benchmarkBzip2CRC PRIVATE indexed_bzip2)
+
+add_executable(benchmarkGzipDecode)
+target_sources(benchmarkGzipDecode PRIVATE ${CMAKE_CURRENT_LIST_DIR}/benchmarkGzipDecode.cpp)
+target_link_libraries(benchmarkGzipDecode PRIVATE librapidgzip)
+
+add_executable(benchmarkCustomInflate)
+target_sources(benchmarkCustomInflate PRIVATE ${CMAKE_CURRENT_LIST_DIR}/benchmarkCustomInflate.cpp)
+target_link_libraries(benchmarkCustomInflate PRIVATE librapidgzip)
+
+add_executable(benchmarkWindowAliasing)
+target_sources(benchmarkWindowAliasing PRIVATE ${CMAKE_CURRENT_LIST_DIR}/benchmarkWindowAliasing.cpp)
+target_link_libraries(benchmarkWindowAliasing PRIVATE librapidgzip)
+add_custom_target(run-benchmarkWindowAliasing
+    COMMAND ./benchmarkWindowAliasing 2>&1 | tee benchmarkWindowAliasing.log
+    VERBATIM
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
+add_dependencies(run-benchmarks run-benchmarkWindowAliasing)
+
+add_executable(benchmarkStoredBlocks)
+target_sources(benchmarkStoredBlocks PRIVATE ${CMAKE_CURRENT_LIST_DIR}/benchmarkStoredBlocks.cpp)
+target_link_libraries(benchmarkStoredBlocks PRIVATE librapidgzip)
+
+
 add_executable(benchmarkGzipBlockFinder)
 target_sources(benchmarkGzipBlockFinder PRIVATE ${CMAKE_CURRENT_LIST_DIR}/benchmarkGzipBlockFinder.cpp)
 target_link_libraries(benchmarkGzipBlockFinder PRIVATE cxxopts librapidgzip libblockfinder zlibstatic)
@@ -109,7 +144,7 @@ endif()
 add_executable(empiricalFalsePositiveRate EXCLUDE_FROM_ALL)
 target_sources(empiricalFalsePositiveRate PRIVATE ${CMAKE_CURRENT_LIST_DIR}/empiricalFalsePositiveRate.cpp)
 target_link_libraries(empiricalFalsePositiveRate PRIVATE librapidgzip)
-target_compile_features(empiricalFalsePositiveRate INTERFACE cxx_std_17)
+target_compile_features(empiricalFalsePositiveRate INTERFACE cxx_std_20)
 
 
 add_executable(benchmarkSequential2023)

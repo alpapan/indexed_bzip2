@@ -18,9 +18,12 @@ target_sources(core INTERFACE
     ${CMAKE_CURRENT_LIST_DIR}/FileRanges.hpp
     ${CMAKE_CURRENT_LIST_DIR}/FileUtils.hpp
     ${CMAKE_CURRENT_LIST_DIR}/JoiningThread.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/Memory.hpp
     ${CMAKE_CURRENT_LIST_DIR}/ParallelBitStringFinder.hpp
     ${CMAKE_CURRENT_LIST_DIR}/Prefetcher.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/ReusableVector.hpp
     ${CMAKE_CURRENT_LIST_DIR}/ScopedGIL.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/simd.hpp
     ${CMAKE_CURRENT_LIST_DIR}/Statistics.hpp
     ${CMAKE_CURRENT_LIST_DIR}/StreamedResults.hpp
     ${CMAKE_CURRENT_LIST_DIR}/TestHelpers.hpp
@@ -28,4 +31,18 @@ target_sources(core INTERFACE
     ${CMAKE_CURRENT_LIST_DIR}/VectorView.hpp
 )
 target_link_libraries(core INTERFACE Threads::Threads filereader)
-target_compile_features(core INTERFACE cxx_std_17)
+if(WIN32)
+    target_link_libraries(core INTERFACE psapi)  # for GetProcessMemoryInfo in Memory.hpp
+endif()
+target_compile_features(core INTERFACE cxx_std_20)
+if(LIBRAPIDARCHIVE_WITH_VMSPLICE)
+    target_compile_definitions(core INTERFACE LIBRAPIDARCHIVE_WITH_VMSPLICE)
+endif()
+target_compile_options(core INTERFACE
+    # The default limit is ~33 M (1<<25) and 99 M seem to be enough currently to compile.
+    # BitManipulation.hpp:243:56: note: in call to 'createReversedBitsLUT<unsigned short>()'
+    #   243 | alignas( 8 ) static constexpr auto REVERSED_BITS_LUT = createReversedBitsLUT<T>();
+    # TODO Compute the LUT once, write it out, and include it, maybe even compress it.
+    "$<$<COMPILE_LANG_AND_ID:CXX,GNU>:-fconstexpr-ops-limit=199000100>"
+    "$<$<COMPILE_LANG_AND_ID:CXX,AppleClang,Clang>:-fconstexpr-steps=199000100>"
+)

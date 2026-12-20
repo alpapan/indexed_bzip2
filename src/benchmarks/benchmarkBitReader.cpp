@@ -39,7 +39,7 @@ benchmarkBitReader( const std::vector<char>& data,
         while ( true ) {
             sum += bitReader.read( nBits );
         }
-    } catch ( const typename CustomBitReader::EndOfFileReached& ) {
+    } catch ( const EndOfFileReached& ) {
         /* Ignore EOF exception. Checking for it in each loop is expensive! */
     }
 
@@ -63,7 +63,7 @@ benchmarkBitReaderTemplatedReadBits( const std::vector<char>& data )
         while ( true ) {
             sum += bitReader.template read<nBits>();
         }
-    } catch ( const typename CustomBitReader::EndOfFileReached& ) {
+    } catch ( const EndOfFileReached& ) {
         /* Ignore EOF exception. Checking for it in each loop is expensive! */
     }
 
@@ -176,7 +176,7 @@ benchmarkBitReaderTemplatedPeekBits( const std::vector<char>& data )
             sum += bitReader.template peek<nBits>();
             bitReader.seekAfterPeek( nBits );
         }
-    } catch ( const typename CustomBitReader::EndOfFileReached& ) {
+    } catch ( const EndOfFileReached& ) {
         /* Ignore EOF exception. Checking for it in each loop is expensive! */
     }
 
@@ -445,18 +445,26 @@ benchmarkBitReaders( const std::vector<char>& data,
             std::cout << "Decoded with " << formatBandwidth( times ) << "\n";
         };
 
-    measureTimes( BenchmarkType::SIMPLE_LOOP, [&] () {
-                      return benchmarkBitReading<MOST_SIGNIFICANT_BITS_FIRST, BitBuffer>( data, nBits );
-                  } );
-    measureTimes( BenchmarkType::BIT_READER_READ, [&] () {
-                      return benchmarkBitReader<MOST_SIGNIFICANT_BITS_FIRST, BitBuffer>( data, nBits );
-                  } );
-    measureTimes( BenchmarkType::BIT_READER_TEMPLATE_READ, [&] () {
-                      return benchmarkBitReaderTemplatedRead<MOST_SIGNIFICANT_BITS_FIRST, BitBuffer>( data, nBits );
-                  } );
-    measureTimes( BenchmarkType::BIT_READER_TEMPLATE_PEEK, [&] () {
-                      return benchmarkBitReaderTemplatedPeek<MOST_SIGNIFICANT_BITS_FIRST, BitBuffer>( data, nBits );
-                  } );
+    measureTimes(
+        BenchmarkType::SIMPLE_LOOP,
+        [&] () {
+            return benchmarkBitReading<MOST_SIGNIFICANT_BITS_FIRST, BitBuffer>( data, nBits );
+        } );
+    measureTimes(
+        BenchmarkType::BIT_READER_READ,
+        [&] () {
+            return benchmarkBitReader<MOST_SIGNIFICANT_BITS_FIRST, BitBuffer>( data, nBits );
+        } );
+    measureTimes(
+        BenchmarkType::BIT_READER_TEMPLATE_READ,
+        [&] () {
+            return benchmarkBitReaderTemplatedRead<MOST_SIGNIFICANT_BITS_FIRST, BitBuffer>( data, nBits );
+        } );
+    measureTimes(
+        BenchmarkType::BIT_READER_TEMPLATE_PEEK,
+        [&] () {
+            return benchmarkBitReaderTemplatedPeek<MOST_SIGNIFICANT_BITS_FIRST, BitBuffer>( data, nBits );
+        } );
 
     return results;
 }

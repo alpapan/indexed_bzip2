@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+
 namespace rapidgzip
 {
 namespace CacheStrategy
@@ -41,6 +42,10 @@ public:
      */
     virtual std::optional<Index>
     evict( std::optional<Index> indexToEvict = {} ) = 0;
+
+    /** Forget all tracked keys without affecting cache statistics. */
+    virtual void
+    clear() = 0;
 };
 
 
@@ -63,7 +68,7 @@ public:
             m_sortedIndexes.erase( match->second );
             match->second = usageNonce;
         }
-        m_sortedIndexes.emplace( usageNonce, index );
+        m_sortedIndexes.emplace( usageNonce, match->first );
     }
 
     [[nodiscard]] std::optional<Index>
@@ -92,6 +97,14 @@ public:
             }
         }
         return evictedIndex;
+    }
+
+    void
+    clear() override
+    {
+        m_lastUsage.clear();
+        m_sortedIndexes.clear();
+        usageNonce = 0;
     }
 
 private:
@@ -169,9 +182,7 @@ public:
             existingEntry->second = std::move( value );
         }
 
-        if ( const auto match = m_accesses.find( key ); match == m_accesses.end() ) {
-            m_accesses[key] = 0;
-        }
+        m_accesses.try_emplace( key, 0 );
 
         m_cacheStrategy.touch( key );
     }
@@ -189,13 +200,15 @@ public:
     [[nodiscard]] bool
     test( const Key& key ) const
     {
-        return m_cache.find( key ) != m_cache.end();
+        return m_cache.contains( key );
     }
 
     void
     clear()
     {
         m_cache.clear();
+        m_accesses.clear();
+        m_cacheStrategy.clear();
     }
 
     void
@@ -211,7 +224,7 @@ public:
     [[nodiscard]] std::optional<Key>
     nextEviction( const std::optional<Key>& key = std::nullopt ) const
     {
-        if ( ( m_cache.size() < capacity() ) || ( key.has_value() && ( m_cache.find( *key ) == m_cache.end() ) ) ) {
+        if ( ( m_cache.size() < capacity() ) || ( key.has_value() && test( *key ) ) ) {
             return std::nullopt;
         }
         return m_cacheStrategy.nextEviction();

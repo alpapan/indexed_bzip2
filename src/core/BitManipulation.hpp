@@ -1,24 +1,22 @@
 #pragma once
 
-#include <array>
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
 
+
 namespace rapidgzip
 {
-[[nodiscard]] inline bool
-isLittleEndian()
-{
-    constexpr uint16_t endianTestNumber = 1;
-    return *reinterpret_cast<const uint8_t*>( &endianTestNumber ) == 1;
-}
-
-
 [[nodiscard]] constexpr uint64_t
 byteSwap( uint64_t value )
 {
+#if defined( __GNUC__ ) || defined( __clang__ )
+    return __builtin_bswap64( value );
+#else
+    /* _byteswap_uint64 is not constexpr on MSVC, so keep the shift/mask form there. */
     value = ( ( value & uint64_t( 0x0000'0000'FFFF'FFFFULL ) ) << 32U ) |
             ( ( value & uint64_t( 0xFFFF'FFFF'0000'0000ULL ) ) >> 32U );
     value = ( ( value & uint64_t( 0x0000'FFFF'0000'FFFFULL ) ) << 16U ) |
@@ -26,6 +24,7 @@ byteSwap( uint64_t value )
     value = ( ( value & uint64_t( 0x00FF'00FF'00FF'00FFULL ) ) << 8U  ) |
             ( ( value & uint64_t( 0xFF00'FF00'FF00'FF00ULL ) ) >> 8U  );
     return value;
+#endif
 }
 
 
@@ -256,7 +255,9 @@ createReversedBitsLUT<uint16_t>()
 
     std::array<T, 1ULL << static_cast<uint8_t>( std::numeric_limits<T>::digits )> result{};
     for ( size_t i = 0; i < result.size(); ++i ) {
-        result[i] = ( REVERSED_BITS_LUT[i & 0xFFU] << 8U ) | REVERSED_BITS_LUT[( i >> 8U ) & 0xFFU];
+        result[i] = static_cast<T>(
+            ( static_cast<unsigned int>( REVERSED_BITS_LUT[i & 0xFFU] ) << 8U )
+            | static_cast<unsigned int>( REVERSED_BITS_LUT[( i >> 8U ) & 0xFFU] ) );
     }
     return result;
 }
@@ -264,7 +265,7 @@ createReversedBitsLUT<uint16_t>()
 
 /* Size: uint16_t: 64 KiB, uint8_t: 256 B */
 template<typename T>
-alignas( 8 ) static constexpr auto REVERSED_BITS_LUT = createReversedBitsLUT<T>();
+alignas( 64 ) static constexpr auto REVERSED_BITS_LUT = createReversedBitsLUT<T>();
 
 
 template<typename T>
@@ -307,10 +308,6 @@ requiredBits( const uint64_t stateCount )
         return 1;
     }
 
-    uint8_t result{ 0 };
-    for ( auto maxValue = stateCount - 1; maxValue != 0; maxValue >>= 1U ) {
-        ++result;
-    }
-    return result;
+    return std::max<uint8_t>( 1, static_cast<uint8_t>( std::bit_width( stateCount - 1 ) ) );
 }
 }  // namespace rapidgzip

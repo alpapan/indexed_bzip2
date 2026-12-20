@@ -173,7 +173,7 @@ simpleRunLengthDecode( const InputContainer& data,
     if constexpr ( std::is_same_v<OutputContainer, std::vector<uint8_t> > ) {
         output.resize( decompressedSize, 0 );
     } else {
-        if ( ( decompressedSize > 0 ) && ( output.size() != decompressedSize ) ) {
+        if ( output.size() != decompressedSize ) {
             throw std::logic_error( "Requested decompressed size does not match container!" );
         }
     }
@@ -200,11 +200,16 @@ simpleRunLengthDecode( const InputContainer& data,
         }
         i += nBytesRead2;
 
+        /* Both checks must avoid overflowing the size_t arithmetic with an untrusted varint length. */
+        if ( length > output.size() - decodedSize ) {
+            throw std::domain_error( "Decoded size points past the end!" );
+        }
+
         switch ( backwardReference )
         {
         case 0:
         {
-            if ( i + length > data.size() ) {
+            if ( length > data.size() - i ) {
                 throw std::domain_error( "Literal count points past the end!" );
             }
 

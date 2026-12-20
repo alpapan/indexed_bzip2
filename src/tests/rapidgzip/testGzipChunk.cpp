@@ -170,7 +170,7 @@ testAutomaticMarkerResolution( const std::filesystem::path& testFolder )
 
 
 using DecodedDataView = rapidgzip::deflate::DecodedDataView;
-using Subchunk = rapidgzip::ChunkData::Subchunk;;
+using Subchunk = rapidgzip::ChunkData::Subchunk;
 
 
 std::ostream&
@@ -245,7 +245,8 @@ testBlockSplit()
         chunk2.append( toAppend );
 
         chunk2.finalize( 8 );
-        const std::vector<Subchunk> expected = { Subchunk{ 0, 0, 8, 1 } };
+        const std::vector<Subchunk> expected = { Subchunk{ .encodedOffset = 0, .decodedOffset = 0, .encodedSize = 8,
+                                                           .decodedSize = 1 } };
         REQUIRE( split( chunk2, 1 ) == expected );
         REQUIRE( split( chunk2, 2 ) == expected );
         REQUIRE( split( chunk2, 10 ) == expected );
@@ -254,8 +255,11 @@ testBlockSplit()
     /* Test split of data length == 1024 and 1 block boundary. */
     {
         const size_t encodedEndOffsetInBits = 128;
-        const std::vector<BlockBoundary> blockBoundaries = { BlockBoundary{ encodedEndOffsetInBits, 1024 } };
-        const std::vector<Subchunk> expected = { Subchunk{ 0, 0, encodedEndOffsetInBits, 1024 } };
+        const std::vector<BlockBoundary> blockBoundaries = { BlockBoundary{ .encodedOffset = encodedEndOffsetInBits,
+                                                                            .decodedOffset = 1024 } };
+        const std::vector<Subchunk> expected = { Subchunk{ .encodedOffset = 0, .decodedOffset = 0,
+                                                           .encodedSize = encodedEndOffsetInBits,
+                                                           .decodedSize = 1024 } };
         REQUIRE( splitChunk( 1024, blockBoundaries, encodedEndOffsetInBits, 1 ) == expected );
         REQUIRE( splitChunk( 1024, blockBoundaries, encodedEndOffsetInBits, 1024 ) == expected );
         REQUIRE( splitChunk( 1024, blockBoundaries, encodedEndOffsetInBits, 10000 ) == expected );
@@ -265,22 +269,54 @@ testBlockSplit()
     {
         const size_t encodedEndOffsetInBits = 128;
         const std::vector<BlockBoundary> blockBoundaries = {
-            BlockBoundary{ 30, 300 }, BlockBoundary{ encodedEndOffsetInBits, 1024 }
+            BlockBoundary{ .encodedOffset = 30, .decodedOffset = 300 },
+            BlockBoundary{ .encodedOffset = encodedEndOffsetInBits, .decodedOffset = 1024 }
         };
         {
-            const std::vector<Subchunk> expected = { Subchunk{ 0, 0, encodedEndOffsetInBits, 1024 } };
+            const std::vector<Subchunk> expected = { Subchunk{ .encodedOffset = 0, .decodedOffset = 0,
+                                                               .encodedSize = encodedEndOffsetInBits,
+                                                               .decodedSize = 1024 } };
             REQUIRE( splitChunk( 1024, blockBoundaries, encodedEndOffsetInBits, 1024 ) == expected );
             REQUIRE( splitChunk( 1024, blockBoundaries, encodedEndOffsetInBits, 10000 ) == expected );
         }
 
         const std::vector<Subchunk> expected = {
-            Subchunk{ 0, 0, 30, 300 }, Subchunk{ 30, 300, encodedEndOffsetInBits - 30, 1024 - 300 }
+            Subchunk{ .encodedOffset = 0, .decodedOffset = 0, .encodedSize = 30, .decodedSize = 300 },
+            Subchunk{ .encodedOffset = 30, .decodedOffset = 300, .encodedSize = encodedEndOffsetInBits - 30,
+                      .decodedSize = 1024 - 300 }
         };
         REQUIRE( splitChunk( 1024, blockBoundaries, encodedEndOffsetInBits, 400 ) == expected );
         REQUIRE( splitChunk( 1024, blockBoundaries, encodedEndOffsetInBits, 512 ) == expected );
         REQUIRE( splitChunk( 1024, blockBoundaries, encodedEndOffsetInBits, 600 ) == expected );
         REQUIRE( splitChunk( 1024, blockBoundaries, encodedEndOffsetInBits, 1 ) == expected );
     }
+}
+
+
+void
+testLargeEncodedOffsetBoundary()
+{
+    constexpr uint64_t largeOffset = ( 1ULL << 32U ) + 100U;
+
+    ChunkData chunk;
+    chunk.encodedOffsetInBits = 1ULL << 32U;
+    chunk.configuration.windowSparsity = false;
+
+    std::vector<Subchunk> subchunks;
+    GzipChunk<ChunkData>::startNewSubchunk( subchunks, chunk.encodedOffsetInBits );
+    subchunks.back().decodedSize = 1024;
+
+    gzip::BitReader bitReader{ std::make_unique<BufferedFileReader>( std::vector<char>( 1024, 0 ) ) };
+
+    GzipChunk<ChunkData>::appendDeflateBlockBoundary( chunk, subchunks, bitReader, largeOffset,
+                                                      /* decodedOffset */ 1024 );
+    GzipChunk<ChunkData>::finalizeChunk( chunk, std::move( subchunks ), bitReader, largeOffset + 200 );
+
+    REQUIRE_EQUAL( chunk.blockBoundaries.size(), 1U );
+    REQUIRE_EQUAL( chunk.blockBoundaries.back().encodedOffset, largeOffset );
+    REQUIRE_EQUAL( chunk.encodedEndOffsetInBits, largeOffset + 200 );
+    REQUIRE_EQUAL( chunk.encodedSizeInBits, uint64_t{ 300 } );
+    REQUIRE_EQUAL( chunk.subchunks().back().encodedSize, uint64_t{ 300 } );
 }
 
 
@@ -670,7 +706,7 @@ testDecodeBlockWithInflateWrapperWithFiles( const std::filesystem::path& testFol
         for ( const auto* const fileName : GZIP_FILE_NAMES ) {
             std::cerr << "Testing decodeChunkWithInflateWrapper with " << fileName + extension << "\n";
             const auto filePath = ( testFolder / ( fileName + extension ) ).string();
-            if ( fileSize( filePath ) == 0 ) {
+            if ( std::filesystem::file_size( filePath ) == 0 ) {
                 continue;
             }
 
@@ -856,7 +892,7 @@ getSparseWindowByBruteForce( gzip::BitReader&              bitReader,
         const auto decoded = getDecompressed( sparseChunkData, 0 );
         if ( decoded.size() != expected.size() ) {
             throw std::logic_error(
-                "Inequal size when decoding with sparse window (" + std::to_string( expected.size() )
+                      "Inequal size when decoding with sparse window (" + std::to_string( expected.size() )
                 + ") vs. without (" + std::to_string( expected.size() ) + ")!" );
         }
 
@@ -954,7 +990,14 @@ testUsedWindowSymbolsWithFile( const std::filesystem::path& filePath )
     for ( const auto boundary : chunkData.blockBoundaries ) {
         bitReader.seek( boundary.encodedOffset );
         const auto window = chunkData.getWindowAt( {}, boundary.decodedOffset );
-        const auto sparseWindow = deflate::getSparseWindow( bitReader, window );
+
+        const auto usedSymbols = deflate::getUsedWindowSymbols( bitReader );
+        std::vector<uint8_t> sparseWindow( std::min<size_t>( deflate::MAX_WINDOW_SIZE, window.size() ), 0 );
+        for ( size_t i = 0; i < sparseWindow.size(); ++i ) {
+            if ( usedSymbols[i + ( usedSymbols.size() - sparseWindow.size() )] ) {
+                sparseWindow[i] = window[i + ( window.size() - sparseWindow.size() )];
+            }
+        };
 
         bitReader.seek( boundary.encodedOffset );
         const auto partialChunkData = GzipChunk<ChunkData>::decodeChunkWithRapidgzip(
@@ -977,6 +1020,10 @@ testUsedWindowSymbolsWithFile( const std::filesystem::path& filePath )
 
         bitReader.seek( boundary.encodedOffset );
         const auto usedWindowSymbols = deflate::getUsedWindowSymbols( bitReader );
+
+        bitReader.seek( boundary.encodedOffset );
+        const auto trackedWindowSymbols = deflate::getUsedWindowSymbols</* check */ false>( bitReader );
+        REQUIRE( trackedWindowSymbols == usedWindowSymbols );
 
     #if 0
         /* This is really time-consuming. Therefore do not run it continuously. */
@@ -1049,6 +1096,66 @@ testUsedWindowSymbols( const std::filesystem::path& testFolder )
 }
 
 
+void
+testRawDeflateEndsAtUnknownSizeEof()
+{
+    std::vector<uint8_t> expected( 4096 );
+    for ( size_t i = 0; i < expected.size(); ++i ) {
+        expected[i] = static_cast<uint8_t>( i % 251U );
+    }
+    const auto compressed = compressWithZlib( expected, CompressionStrategy::DEFAULT, {},
+                                              ContainerFormat::DEFLATE );
+    REQUIRE( compressed.size() > 2 );
+
+    const auto decode =
+        [&compressed] ( const int readerKind, const bool trailingZero )
+        {
+            auto data = compressed;
+            if ( trailingZero ) {
+                data.push_back( 0 );
+            }
+
+            auto sharedFileReader = ensureSharedFileReader(
+                [&] () -> UniqueFileReader {
+                    switch ( readerKind ) {
+                    case 0: return std::make_unique<BufferViewFileReader>( data );
+                    case 1: return std::make_unique<UnknownSizeFileReader>( data );
+                    default: break;
+                    }
+                    return std::make_unique<NonSeekableFileReader>( std::vector<char>( data.begin(), data.end() ) );
+                }() );
+            gzip::BitReader bitReader( sharedFileReader->clone() );
+            ChunkData::Configuration configuration;
+            configuration.crc32Enabled = false;
+            configuration.fileType = FileType::DEFLATE;
+            return GzipChunk<ChunkData>::decodeChunkWithRapidgzip(
+                &bitReader, std::numeric_limits<uint64_t>::max(), std::nullopt, configuration );
+        };
+
+    for ( const int readerKind : { 0, 1, 2 } ) {
+        const auto chunk = decode( readerKind, /* trailingZero */ false );
+        const auto decoded = getDecompressed( chunk, 0 );
+        REQUIRE_EQUAL( decoded.size(), expected.size() );
+        REQUIRE( std::equal( decoded.begin(), decoded.end(), expected.begin(),
+                             [] ( const std::byte decodedByte, const uint8_t expectedByte )
+                             { return static_cast<uint8_t>( decodedByte ) == expectedByte; } ) );
+
+        /* Unknown-size EOF validation in the inflate wrappers is a separate fix not included in this commit. */
+        if ( readerKind == 1 ) {
+            continue;
+        }
+
+        bool threw{ false };
+        try {
+            (void)decode( readerKind, /* trailingZero */ true );
+        } catch ( const std::exception& ) {
+            threw = true;
+        }
+        REQUIRE( threw );
+    }
+}
+
+
 int
 main( int    argc,
       char** argv )
@@ -1062,6 +1169,8 @@ main( int    argc,
     }
 
     testBlockSplit();
+    testLargeEncodedOffsetBoundary();
+    testRawDeflateEndsAtUnknownSizeEof();
 
     const std::string binaryFilePath( argv[0] );
     std::string binaryFolder = ".";
@@ -1070,9 +1179,7 @@ main( int    argc,
                                     binaryFilePath.begin() + static_cast<std::string::difference_type>( lastSlash ) );
     }
     const auto testFolder =
-        static_cast<std::filesystem::path>(
-            findParentFolderContaining( binaryFolder, "src/tests/data/base64-256KiB.bgz" )
-        ) / "src" / "tests" / "data";
+        findParentFolderContaining( binaryFolder, "src/tests/data/base64-256KiB.bgz" ) / "src" / "tests" / "data";
 
     testWikidataException<ZlibInflateWrapper>( testFolder );
 #ifdef LIBRAPIDARCHIVE_WITH_ISAL

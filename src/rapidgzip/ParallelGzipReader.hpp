@@ -17,6 +17,7 @@
 
 #include <core/AffinityHelpers.hpp>
 #include <core/BlockMap.hpp>
+#include <core/Memory.hpp>
 #include <core/common.hpp>
 #include <filereader/FileReader.hpp>
 #include <filereader/Shared.hpp>
@@ -26,10 +27,11 @@
     #include <filereader/Standard.hpp>
 #endif
 
+#include "ChecksumVerifier.hpp"
+#include "gzip/adler32.hpp"
 #include "gzip/crc32.hpp"
 #include "gzip/gzip.hpp"
 #include "GzipChunkFetcher.hpp"
-#include "GzipBlockFinder.hpp"
 #include "IndexFileFormat.hpp"
 
 
@@ -280,7 +282,7 @@ public:
                         uint64_t         chunkSizeInBytes = 4_Mi ) :
         m_chunkSizeInBytes( std::max( 8_Ki, chunkSizeInBytes ) ),
         m_sharedFileReader( ensureSharedFileReader( std::move( fileReader ) ) ),
-        m_fetcherParallelization( parallelization == 0 ? availableCores() : parallelization ),
+        m_fetcherParallelization( std::max<size_t>( 1U, parallelization == 0 ? availableCores() : parallelization ) ),
         m_startBlockFinder(
             [this] () {
                 return std::make_unique<BlockFinder>(
@@ -292,17 +294,17 @@ public:
         setMaxDecompressedChunkSize( 20U * m_chunkSizeInBytes );
 
         const auto fileSize = m_sharedFileReader->size();
-        if ( fileSize && ( m_chunkSizeInBytes * 2U * parallelization > *fileSize ) ) {
-            /* Use roughly as many chunks as there is parallelization.
-             * Multiply a factor of two, to give the thread pool more time to be filled out.
+        if ( fileSize && ( parallelization > 0 ) && ( m_chunkSizeInBytes * parallelization > *fileSize ) ) {
+            /* Use roughly as many chunks as there is parallelization. Do not reduce the chunk size
+             * further than that because every chunk has to find or validate its start offset and carries
+             * a window, so many small chunks cost more than the shorter prefetch distance saves.
              * Bound the minimum chunk size because of the block finder overhead for gzip,
              * because <900kB chunks might not have any real work to do, and to avoid many threads
              * being started for very small files.
-             * This formula is mostly optimized for silesia.tar.bz2.
              * Speed isn't that important for small gzip files because it decompresses many times faster.
              * In the first place, this implementation is intended towards very large files not small files. */
             m_chunkSizeInBytes =
-                std::max( 512_Ki, ceilDiv( ceilDiv( *fileSize, 3U * parallelization ), 512_Ki ) * 512_Ki );
+                std::max( 512_Ki, ceilDiv( ceilDiv( *fileSize, parallelization ), 512_Ki ) * 512_Ki );
         }
 
         m_sharedFileReader->setStatisticsEnabled( m_statisticsEnabled );
@@ -317,7 +319,8 @@ public:
         if ( singlePassFileReader != nullptr ) {
             singlePassFileReader->setMaxReusableChunkCount(
                 static_cast<size_t>(
-                    std::ceil( static_cast<double>( parallelization ) * static_cast<double>( m_chunkSizeInBytes )
+                    std::ceil( static_cast<double>( m_fetcherParallelization )
+                               * static_cast<double>( m_chunkSizeInBytes )
                                / static_cast<double>( SinglePassFileReader::CHUNK_SIZE ) ) ) );
             setKeepIndex( false );
         }
@@ -363,15 +366,17 @@ public:
             out << "[ParallelGzipReader] Time spent:\n";
             out << "    Writing to output         : " << m_writeOutputTime << " s\n";
             out << "    Computing CRC32           : " << m_crc32Time << " s\n";
-            out << "    Number of verified CRC32s : " << m_verifiedCRC32Count << "\n";
+            out << "    Number of verified CRC32s : " << m_checksumVerifier.verifiedCRC32Count() << "\n";
+            out << "    Number of verified Adler32s: " << m_checksumVerifier.verifiedAdler32Count() << "\n";
             out << "\nChunk Configuration:\n";
-            out << "    CRC32 enabled      : " << m_crc32.enabled() << "\n";
+            out << "    CRC32 enabled      : " << m_checksumVerifier.enabled() << "\n";
             out << "    Window compression : " << ( m_windowCompressionType
                                                     ? toString( *m_windowCompressionType )
                                                     : std::string( "Default" ) ) << "\n";
             out << "    Window sparsity    : " << m_windowSparsity << "\n";
-            std::cerr << std::endl;
+            std::cerr << out.str() << std::endl;
         }
+        close();
     }
 
     void
@@ -428,6 +433,14 @@ public:
         m_chunkFetcher.reset();
         m_blockFinder.reset();
         m_sharedFileReader.reset();
+        /* Keep maps that are still referenced by an exported index. */
+        if ( m_windowMap.use_count() == 1 ) {
+            m_windowMap->clear();
+        }
+        if ( m_blockMap.use_count() == 1 ) {
+            m_blockMap->clear();
+        }
+        releaseUnusedMemory();
     }
 
     [[nodiscard]] bool
@@ -448,7 +461,7 @@ public:
         throw std::logic_error( "Not implemented!" );
     }
 
-    [[nodiscard]] size_t
+    [[nodiscard]] uintmax_t
     tell() const override
     {
         if ( m_atEndOfFile ) {
@@ -475,7 +488,7 @@ public:
         return m_sharedFileReader->tell();
     }
 
-    [[nodiscard]] std::optional<size_t>
+    [[nodiscard]] std::optional<uintmax_t>
     size() const override
     {
         if ( !m_blockMap->finalized() ) {
@@ -567,12 +580,14 @@ public:
     read( const WriteFunctor& writeFunctor,
           const size_t        nBytesToRead = std::numeric_limits<size_t>::max() )
     {
+        /* Beware, this also effectively disables checksum verification for imported indexes.
+         * Specify a dummy functor if that is not desired. */
         if ( !writeFunctor && m_blockMap->finalized() ) {
             const auto oldOffset = tell();
-            const auto newOffset = seek( nBytesToRead > static_cast<size_t>( std::numeric_limits<long long int>::max() )
-                                         ? std::numeric_limits<long long int>::max()
-                                         : nBytesToRead,
-                                         SEEK_CUR );
+            const auto remainingBytes = static_cast<uintmax_t>( m_blockMap->back().second ) - oldOffset;
+            const auto newOffset = nBytesToRead >= remainingBytes
+                                   ? seek( 0, SEEK_END )
+                                   : seek( static_cast<long long int>( nBytesToRead ), SEEK_CUR );
             return newOffset - oldOffset;
         }
 
@@ -591,7 +606,7 @@ public:
             const ScopedGILUnlock unlockedGIL;
         #endif
 
-            const auto blockResult = chunkFetcher().get( m_currentPosition );
+            const auto blockResult = chunkFetcher().get( static_cast<uint64_t>( m_currentPosition ) );
             if ( !blockResult ) {
                 m_atEndOfFile = true;
                 break;
@@ -610,7 +625,7 @@ public:
                 std::stringstream message;
                 message << "[ParallelGzipReader] Block does not contain the requested offset! "
                         << "Requested offset from chunk fetcher: " << m_currentPosition
-                        << " (" << formatBytes( m_currentPosition ) << ")"
+                        << " (" << formatBytes( static_cast<uint64_t>( m_currentPosition ) ) << ")"
                         << ", decoded offset: " << decodedOffsetInBytes
                         << " (" << formatBytes( decodedOffsetInBytes ) << ")"
                         << ", block data encoded offset: " << formatBits( chunkData->encodedOffsetInBits )
@@ -621,17 +636,26 @@ public:
                 throw std::logic_error( std::move( message ).str() );
             }
 
-            const auto nBytesToDecode = std::min( blockSize - offsetInBlock, nBytesToRead - nBytesDecoded );
+            const auto nBytesToDecode = static_cast<size_t>(
+                std::min<uintmax_t>( static_cast<uintmax_t>( blockSize ) - offsetInBlock,
+                                     nBytesToRead - nBytesDecoded ) );
 
             [[maybe_unused]] const auto tCRC32Start = now();
-            processCRC32( chunkData, offsetInBlock, nBytesToDecode );
+            std::optional<uint64_t> firstBlockEncodedOffset;
+            if ( m_checksumVerifier.needsFirstBlockOffset( *chunkData ) && m_blockFinder ) {
+                const auto [offset, errorCode] = m_blockFinder->get( /* block index */ 0, /* timeout */ 0 );
+                if ( offset && ( errorCode == BlockFinder::GetReturnCode::SUCCESS ) ) {
+                    firstBlockEncodedOffset = *offset;
+                }
+            }
+            m_checksumVerifier.processChunk( *chunkData, decodedOffsetInBytes, firstBlockEncodedOffset );
             if ( m_statisticsEnabled ) {
                 m_crc32Time += duration( tCRC32Start );
             }
 
             if ( writeFunctor ) {
                 [[maybe_unused]] const auto tWriteStart = now();
-                writeFunctor( chunkData, offsetInBlock, nBytesToDecode );
+                writeFunctor( chunkData, static_cast<size_t>( offsetInBlock ), nBytesToDecode );
                 if ( m_statisticsEnabled ) {
                     m_writeOutputTime += duration( tWriteStart );
                 }
@@ -658,7 +682,7 @@ public:
         return nBytesDecoded;
     }
 
-    size_t
+    uintmax_t
     seek( long long int offset,
           int           origin = SEEK_SET ) override
     {
@@ -690,6 +714,7 @@ public:
             if ( !seekable() ) {
                 throw std::invalid_argument( "Cannot seek backwards with non-seekable input!" );
             }
+            m_checksumVerifier.resetState( positiveOffset );
             m_atEndOfFile = false;
             m_currentPosition = positiveOffset;
             return positiveOffset;
@@ -697,18 +722,20 @@ public:
 
         /* m_blockMap is only accessed by read and seek, which are not to be called from different threads,
          * so we do not have to lock it. */
-        const auto blockInfo = m_blockMap->findDataOffset( positiveOffset );
+        const auto blockInfo = m_blockMap->findDataOffset( static_cast<uint64_t>( positiveOffset ) );
         if ( positiveOffset < blockInfo.decodedOffsetInBytes ) {
             throw std::logic_error( "Block map returned unwanted block!" );
         }
 
         if ( blockInfo.contains( positiveOffset ) ) {
+            m_checksumVerifier.resetState( positiveOffset );
             m_currentPosition = positiveOffset;
             m_atEndOfFile = m_blockMap->finalized() && ( m_currentPosition >= m_blockMap->back().second );
             return tell();
         }
 
         if ( m_blockMap->finalized() ) {
+            m_checksumVerifier.resetState( positiveOffset );
             m_atEndOfFile = true;
             m_currentPosition = m_blockMap->back().second;
             return tell();
@@ -717,6 +744,7 @@ public:
         /* Jump to furthest known point as performance optimization. Note that even if that is right after
          * the last byte, i.e., offset == size(), then no eofbit is set even in ifstream! In ifstream you
          * can even seek to after the file end with no fail bits being set in my tests! */
+        m_checksumVerifier.resetState( positiveOffset );
         m_atEndOfFile = false;
         m_currentPosition = blockInfo.decodedOffsetInBytes + blockInfo.decodedSizeInBytes;
         read( -1, nullptr, positiveOffset - tell() );
@@ -737,7 +765,7 @@ public:
      * @return vectors of block data: offset in file, offset in decoded data
      *         (cumulative size of all prior decoded blocks).
      */
-    [[nodiscard]] std::map<size_t, size_t>
+    [[nodiscard]] std::map<uint64_t, uint64_t>
     blockOffsets()
     {
         if ( !m_blockMap->finalized() ) {
@@ -755,8 +783,14 @@ public:
      * a shared pointer to the WindowMap, which is not to be modified. Making GzipIndex const forces
      * the caller to deep clone the index and WindowMap for, e.g., the setBlockOffsets API, which
      * destructively moves from the WindowMap.
+     *
+     * The returned window map is shared with this reader rather than copied. It is intended for
+     * short-lived use such as exporting or handing to another reader. Retaining the returned index
+     * across further calls on this reader is not supported as a stable snapshot; call clone() first.
+     * Window maps change rarely and supporting async sharing of the returned pointer is not intended.
      */
-    [[nodiscard]] const GzipIndex  // NOLINT(readability-const-return-type)
+    // NOLINTNEXTLINE(readability-const-return-type)
+    [[nodiscard]] const GzipIndex
     gzipIndex( bool withLineOffsets = false )
     {
         const auto offsets = blockOffsets();  // Also finalizes reading implicitly.
@@ -792,17 +826,19 @@ public:
                 break;
             default:
                 throw std::runtime_error(
-                    "Cannot add line offsets to index when the gathered line offsets gathered are something "
-                    "other than newline or carriage return!" );
+                          "Cannot add line offsets to index when the gathered line offsets gathered are something "
+                          "other than newline or carriage return!" );
             }
         }
 
         /* Heuristically determine a checkpoint spacing from the existing checkpoints. */
-        size_t maximumDecompressedSpacing{ 0 };
+        uint64_t maximumDecompressedSpacing{ 0 };
         for ( auto it = offsets.begin(), nit = std::next( offsets.begin() ); nit != offsets.end(); ++it, ++nit ) {
-            maximumDecompressedSpacing = std::max( maximumDecompressedSpacing, nit->second - it->second );
+            maximumDecompressedSpacing = std::max<uint64_t>( maximumDecompressedSpacing, nit->second - it->second );
         }
-        index.checkpointSpacing = maximumDecompressedSpacing / 32_Ki * 32_Ki;
+        index.checkpointSpacing = static_cast<uint32_t>(
+            std::min<uint64_t>( maximumDecompressedSpacing, std::numeric_limits<uint32_t>::max() )
+            / 32_Ki * 32_Ki );
 
         auto lineOffset = m_newlineOffsets.begin();
         for ( const auto& [compressedOffsetInBits, uncompressedOffsetInBytes] : offsets ) {
@@ -907,7 +943,7 @@ public:
      * @return vectors of block data: offset in file, offset in decoded data
      *         (cumulative size of all prior decoded blocks).
      */
-    [[nodiscard]] std::map<size_t, size_t>
+    [[nodiscard]] std::map<uint64_t, uint64_t>
     availableBlockOffsets() const
     {
         return m_blockMap->blockOffsets();
@@ -922,15 +958,54 @@ public:
         return m_chunkFetcher->statistics();
     }
 
+    /**
+     * Enables or disables integrated checksum verification (CRC32 for gzip/BGZF and Adler32 for zlib).
+     * Enabling is only possible before reading starts because cached chunks decoded without checksums cannot
+     * be retroactively verified. Disabling is always allowed.
+     */
     void
     setCRC32Enabled( bool enabled )
     {
-        if ( m_crc32.enabled() == enabled ) {
+        if ( m_checksumVerifier.enabled() == enabled ) {
             return;
         }
+        if ( enabled ) {
+            if ( tell() != 0 ) {
+                throw std::invalid_argument( "Checksum verification can only be enabled before reading starts!" );
+            }
+            if ( m_chunkFetcher ) {
+                m_chunkFetcher->clearCache();
+            }
+            m_checksumVerifier.resetState( 0 );
+        }
 
-        m_crc32.setEnabled( enabled && ( tell() == 0 ) );
+        m_checksumVerifier.setEnabled( enabled );
         applyChunkDataConfiguration();
+    }
+
+    /**
+     * Selects the decoder used for chunk decompression. The default AUTOMATIC preserves the existing
+     * behavior: ISA-L for resolved windows and the custom decoder only where markers are required.
+     * The selection is scoped to this reader and must be made before reading starts.
+     */
+    void
+    setInflateBackend( InflateBackend backend )
+    {
+        validateInflateBackend( backend );
+        if ( backend == m_inflateBackend ) {
+            return;
+        }
+        if ( ( tell() != 0 ) || ( m_blockMap && !m_blockMap->empty() ) ) {
+            throw std::invalid_argument( "The inflate backend can only be changed before reading starts!" );
+        }
+        m_inflateBackend = backend;
+        applyChunkDataConfiguration();
+    }
+
+    [[nodiscard]] InflateBackend
+    inflateBackend() const noexcept
+    {
+        return m_inflateBackend;
     }
 
     void
@@ -983,7 +1058,7 @@ public:
 
 private:
     void
-    setBlockOffsets( const std::map<size_t, size_t>& offsets )
+    setBlockOffsets( const std::map<uint64_t, uint64_t>& offsets )
     {
         /**
          * @todo Join very small consecutive block offsets until it roughly reflects the chunk size?
@@ -1001,11 +1076,20 @@ private:
             throw std::invalid_argument( "May not clear offsets. Construct a new ParallelGzipReader instead!" );
         }
 
-        setBlockFinderOffsets( offsets );
-
+        m_checksumVerifier.resetState( tell() );
         if ( offsets.size() < 2 ) {
             throw std::invalid_argument( "Block offset map must contain at least one valid block and one EOS block!" );
         }
+        if ( offsets.begin()->second != 0 ) {
+            throw std::invalid_argument( "The first block offset must map compressed offset 0 to decoded offset 0!" );
+        }
+
+        /* Wait for in-flight chunk jobs before finalizing the new finder offsets. A worker that finishes a
+         * stale chunk afterwards would try to insert into the finalized finder, which throws. */
+        if ( m_chunkFetcher ) {
+            m_chunkFetcher->clearCache();
+        }
+        setBlockFinderOffsets( offsets );
         m_blockMap->setBlockOffsets( offsets );
     }
 
@@ -1013,25 +1097,21 @@ public:
     void
     setBlockOffsets( const GzipIndex& index )
     {
-        if ( index.checkpoints.empty() || !index.windows ) {
+        if ( closed() ) {
+            throw std::invalid_argument( "You may not call setBlockOffsets on closed ParallelGzipReader!" );
+        }
+
+        if ( index.checkpoints.empty() ) {
             return;
         }
 
-        const auto lockedWindows = index.windows->data();
-        if ( lockedWindows.second == nullptr ) {
-            throw std::invalid_argument( "Index window map must be a valid pointer!" );
-        }
+        index.validate( m_sharedFileReader->size() );
 
-        const auto lessOffset =
-            [] ( const auto& a, const auto& b ) {
-                return a.uncompressedOffsetInBytes < b.uncompressedOffsetInBytes;
-            };
-        if ( !std::is_sorted( index.checkpoints.begin(), index.checkpoints.end(), lessOffset ) ) {
-            throw std::invalid_argument( "Index checkpoints must be sorted by uncompressed offsets!" );
-        }
-
-        m_indexIsImported = true;
-        m_keepIndex = true;
+        /* Copy the shared windows before touching m_windowMap. setBlockOffsets() may be called with this
+         * reader's own gzipIndex(), in which case both maps are the same object and holding the lock while
+         * inserting would deadlock on the non-recursive mutex. This copies std::map<size_t, SharedWindow>,
+         * i.e., only pointers to constant windows, not the actual window contents and there is bearable. */
+        const auto windows = *index.windows->data().second;
 
         std::optional<char> newlineCharacter;
         switch ( index.newlineFormat )
@@ -1044,28 +1124,21 @@ public:
             break;
         }
 
+        std::vector<NewlineOffset> newNewlineOffsets;
         if ( index.hasLineOffsets && newlineCharacter ) {
-            m_newlineCharacter = newlineCharacter;
-            m_newlineOffsets.resize( index.checkpoints.size() );
-            std::transform( index.checkpoints.begin(), index.checkpoints.end(), m_newlineOffsets.begin(),
+            newNewlineOffsets.resize( index.checkpoints.size() );
+            std::transform( index.checkpoints.begin(), index.checkpoints.end(), newNewlineOffsets.begin(),
                             [] ( const auto& checkpoint ) {
-                NewlineOffset newlineOffset;
-                newlineOffset.lineOffset = checkpoint.lineOffset;
-                newlineOffset.uncompressedOffsetInBytes = checkpoint.uncompressedOffsetInBytes;
-                return newlineOffset;
-            } );
-
-            /* Checkpoints should already be sorted and therefore also the newline offsets. Check just to be sure.
-             * We are not sorting here because it may be impossible to sort by line offsets and uncompressed offsets
-             * for inconsistent index data! */
-            const auto lessLineOffset = [] ( const auto& a, const auto& b ) { return a.lineOffset < b.lineOffset; };
-            if ( !std::is_sorted( m_newlineOffsets.begin(), m_newlineOffsets.end(), lessLineOffset ) ) {
-                throw std::invalid_argument( "Index checkpoints must be sorted by line offsets!" );
-            }
+                                NewlineOffset newlineOffset;
+                                newlineOffset.lineOffset = checkpoint.lineOffset;
+                                newlineOffset.uncompressedOffsetInBytes = checkpoint.uncompressedOffsetInBytes;
+                                return newlineOffset;
+                            } );
         }
 
         /* Generate simple compressed to uncompressed offset map from index. */
-        std::map<size_t, size_t> newBlockOffsets;
+        std::map<uint64_t, uint64_t> newBlockOffsets;
+        WindowMap::Windows newWindows;
         for ( size_t i = 0; i < index.checkpoints.size(); ++i ) {
             const auto& checkpoint = index.checkpoints[i];
 
@@ -1110,10 +1183,10 @@ public:
              * Bgzip indexes do not have windows because they are not needed, so we do not have to insert anything
              * into the WindowMap in that case. Bgzip indexes will be detected by the magic bytes and in that case
              * windows should never be looked up in the WindowMap in the first place. */
-            if ( const auto window = lockedWindows.second->find( checkpoint.compressedOffsetInBits );
-                 window != lockedWindows.second->end() )
+            if ( const auto window = windows.find( checkpoint.compressedOffsetInBits );
+                 window != windows.end() )
             {
-                m_windowMap->emplaceShared( checkpoint.compressedOffsetInBits, window->second );
+                newWindows.emplace( checkpoint.compressedOffsetInBits, window->second );
             }
         }
 
@@ -1122,19 +1195,43 @@ public:
              fileEndOffset == newBlockOffsets.end() )
         {
             newBlockOffsets.emplace( index.compressedSizeInBytes * 8, index.uncompressedSizeInBytes );
-            m_windowMap->emplace( index.compressedSizeInBytes * 8, {}, CompressionType::NONE );
+            newWindows.emplace( index.compressedSizeInBytes * 8,
+                                std::make_shared<WindowMap::Window>( WindowMap::WindowView{},
+                                                                     CompressionType::NONE ) );
         } else if ( fileEndOffset->second != index.uncompressedSizeInBytes ) {
             throw std::invalid_argument( "Index has contradicting information for the file end information!" );
         }
 
-        setBlockOffsets( newBlockOffsets );
+        if ( newBlockOffsets.size() < 2 ) {
+            throw std::invalid_argument( "Block offset map must contain at least one valid block and one EOS block!" );
+        }
 
+        /* Commit the new state only after all validations so that a rejected import leaves the reader unchanged. */
+        m_indexIsImported = true;
+        m_keepIndex = true;
+        if ( index.hasLineOffsets && newlineCharacter ) {
+            m_newlineCharacter = newlineCharacter;
+            m_newlineOffsets = std::move( newNewlineOffsets );
+        } else {
+            m_newlineOffsets.clear();
+        }
+
+        setBlockOffsets( newBlockOffsets );
+        for ( const auto& [encodedOffsetInBits, window] : newWindows ) {
+            m_windowMap->emplaceShared( encodedOffsetInBits, window );
+        }
+
+        /* Ensure the fetcher exists and start from an empty cache after replacing the block map. */
         chunkFetcher().clearCache();
     }
 
     void
     importIndex( UniqueFileReader indexFile )
     {
+        if ( closed() ) {
+            throw std::invalid_argument( "You may not call importIndex on closed ParallelGzipReader!" );
+        }
+
         const auto t0 = now();
         setBlockOffsets( readGzipIndex( std::move( indexFile ), m_sharedFileReader->clone(),
                                         m_fetcherParallelization ) );
@@ -1154,30 +1251,11 @@ public:
             throw std::invalid_argument( "Exporting index not supported when index-keeping has been disabled!" );
         }
 
-        const GzipIndex* indexToExport = nullptr;
-        std::unique_ptr<GzipIndex> tempIndex;
-
-        if ( checkpointSpacing.has_value() ) {
-            // Re-read the file with the specified checkpoint spacing
-            tempIndex = std::make_unique<GzipIndex>( gzipIndexWithSpacing( *checkpointSpacing ).clone() );
-            indexToExport = tempIndex.get();
+        if ( checkpointSpacing.has_value() && ( indexFormat == IndexFormat::INDEXED_GZIP ) ) {
+            /* Re-read the file with the specified checkpoint spacing. The gztool formats ignore the spacing. */
+            writeGzipIndex( gzipIndexWithSpacing( *checkpointSpacing ), checkedWrite, indexFormat );
         } else {
-            // Use existing block offsets
-            tempIndex = std::make_unique<GzipIndex>( gzipIndex( false ).clone() );
-            indexToExport = tempIndex.get();
-        }
-
-        switch ( indexFormat )
-        {
-        case IndexFormat::INDEXED_GZIP:
-            indexed_gzip::writeGzipIndex( *indexToExport, checkedWrite );
-            break;
-        case IndexFormat::GZTOOL:
-            gztool::writeGzipIndex( gzipIndex( false ), checkedWrite );
-            break;
-        case IndexFormat::GZTOOL_WITH_LINES:
-            gztool::writeGzipIndex( gzipIndex( true ), checkedWrite );
-            break;
+            writeGzipIndex( gzipIndex( indexFormat == IndexFormat::GZTOOL_WITH_LINES ), checkedWrite, indexFormat );
         }
 
         if ( m_showProfileOnDestruction ) {
@@ -1217,7 +1295,16 @@ public:
             return;
         }
 
-        const Finally restorePosition{ [this, oldOffset = tell()] () { seek( oldOffset ); } };
+        /* Backward seeking is intentionally disabled when index-keeping is off, including for non-seekable inputs.
+         * Restoring the old position would throw on normal return in that case. This affects the C++ API:
+         * the rapidgzip CLI's non-seekable path fails earlier in the read functor, so no CLI behavior changes. */
+        const auto canRestorePosition = m_keepIndex;
+        const Finally restorePosition{
+            [this, oldOffset = tell(), canRestorePosition] () {
+                if ( canRestorePosition ) {
+                    seek( oldOffset );
+                }
+            } };
 
         /* If it was already toggled on, simply read until the end to gather all offsets. */
         if ( !blockOffsetsComplete() ) {
@@ -1225,100 +1312,23 @@ public:
             return;
         }
 
-        /* Block offset is complete, check if line offsets are complete by checking the last one. */
-        uint64_t processedBytes{ m_newlineOffsets.empty() ? 0 : m_newlineOffsets.back().uncompressedOffsetInBytes };
+        /* Block offsets are complete. Check whether line offsets already reach the file end. */
+        const uint64_t processedBytes =
+            m_newlineOffsets.empty() ? 0 : m_newlineOffsets.back().uncompressedOffsetInBytes;
         if ( const auto fileSize = size(); fileSize && !m_newlineOffsets.empty() && ( processedBytes >= fileSize ) ) {
             return;
         }
 
-        /* This may be necessary when the block map has been finalized because an index without line information
-         * has been imported! In that case, we need to gather line information manually like a user would. */
-
-        /* Collect line offsets until the next chunk offset has been added to the map. Then, we can look for the
-         * line number at that exact chunk offset and insert it and clear our temporary results. */
-        uint64_t processedLines{ m_newlineOffsets.empty() ? 0 : m_newlineOffsets.back().lineOffset };
-        /** Index i stores the byte offset for the (processedLines + i)-th line. */
-        std::vector<uint64_t> newlineOffsets;
-
-        const auto collectLineOffsets =
-            [this, &processedLines, &newlineOffsets, &processedBytes, newlineCharacter = m_newlineCharacter.value()]
-            ( const std::shared_ptr<rapidgzip::ChunkData>& chunkData,
-              const size_t                                 offsetInChunk,
-              const size_t                                 dataToWriteSize )
-            {
-                /* Iterate over the requested data range of the chunk and collect byte offsets for every newline. */
-                using rapidgzip::deflate::DecodedData;
-                for ( auto it = DecodedData::Iterator( *chunkData, offsetInChunk, dataToWriteSize );
-                      static_cast<bool>( it ); ++it )
-                {
-                    const auto& [buffer, size] = *it;
-
-                    const std::string_view view{ reinterpret_cast<const char*>( buffer ), size };
-                    for ( auto position = view.find( newlineCharacter, 0 );
-                          position != std::string_view::npos;
-                          position = view.find( newlineCharacter, position + 1 ) )
-                    {
-                        newlineOffsets.emplace_back( processedBytes + position );
-                    }
-
-                    processedBytes += size;
-                }
-
-                /* Iterate over all found newline offsets and start inserting an actual byte->newline offset pair
-                 * but only once per chunk to reduce the index size. */
-                auto it = newlineOffsets.begin();
-                while ( it != newlineOffsets.end() ) {
-                    const auto chunkInfo = m_blockMap->findDataOffset( *it );
-                    if ( !chunkInfo.contains( *it ) ) {
-                        /* I don't think this can happen. It happens when the currently processed chunk
--                        * is not yet registered in the chunk map. */
-                        std::cerr << "[Warning] Offset in processed chunk was not found in chunk map!\n";
-                        break;
-                    }
-
-                    if ( m_newlineOffsets.empty() || ( m_newlineOffsets.back().uncompressedOffsetInBytes != *it ) ) {
-                        NewlineOffset newlineOffset;
-                        newlineOffset.lineOffset = static_cast<uint64_t>( std::distance( newlineOffsets.begin(), it ) )
-                                                   + processedLines;
-                        newlineOffset.uncompressedOffsetInBytes = chunkInfo.decodedOffsetInBytes;
-
-                        if ( !m_newlineOffsets.empty() ) {
-                            if ( m_newlineOffsets.back().uncompressedOffsetInBytes >= *it ) {
-                                std::stringstream message;
-                                message << "Got earlier or equal chunk offset than the last processed one! "
-                                        << "Last newline byte offset: "
-                                        << m_newlineOffsets.back().uncompressedOffsetInBytes
-                                        << ", found newline byte offset: " << *it;
-                                throw std::logic_error( std::move( message ).str() );
-                            }
-
-                            if ( m_newlineOffsets.back().lineOffset > newlineOffset.lineOffset ) {
-                                throw std::logic_error( "Got earlier line offset than the last processed one!" );
-                            }
-                        }
-
-                        m_newlineOffsets.emplace_back( newlineOffset );
-                    }
-
-                    /* Skip over all newlines still in the last processed chunk. */
-                    while ( ( it != newlineOffsets.end() ) && chunkInfo.contains( *it ) ) {
-                        ++it;
-                    }
-                }
-
-                processedLines += static_cast<uint64_t>( std::distance( newlineOffsets.begin(), it ) );
-                newlineOffsets.erase( newlineOffsets.begin(), it );
-            };
-
+        /* Replay chunk decoding and feed each decoded chunk range to the same handler used by the automatic
+         * chunk indexing callback. This repairs line offsets after importing an index without line information. */
         seekTo( processedBytes );
-        read( collectLineOffsets );
+        read( [this] ( const auto& chunkData, const auto offsetInChunk, const auto dataToWriteSize ) {
+                  this->gatherLineOffsets( chunkData, offsetInChunk, dataToWriteSize );
+              } );
 
-        /* Insert information for the end-of-file offset. */
-        if ( m_newlineOffsets.empty() || ( processedBytes > m_newlineOffsets.back().uncompressedOffsetInBytes ) ) {
-            NewlineOffset newlineOffset;
-            newlineOffset.uncompressedOffsetInBytes = processedBytes;
-            newlineOffset.lineOffset = processedLines + newlineOffsets.size();
-            m_newlineOffsets.emplace_back( newlineOffset );
+        /* Empty streams never invoke the read functor but still need an offset 0 entry. */
+        if ( m_newlineOffsets.empty() ) {
+            m_newlineOffsets.emplace_back( NewlineOffset{ .lineOffset = 0, .uncompressedOffsetInBytes = 0 } );
         }
     }
 
@@ -1327,7 +1337,7 @@ public:
      * @note Bzip2 is block based and blocks are currently read fully, meaning that the granularity
      *       of the returned position is ~100-900kB. It's only useful for a rough estimate.
      */
-    [[nodiscard]] size_t
+    [[nodiscard]] uintmax_t
     tellCompressed() const
     {
         if ( !m_blockMap || m_blockMap->empty() ) {
@@ -1353,8 +1363,9 @@ public:
     void
     joinThreads()
     {
-        m_chunkFetcher.reset();
-        m_blockFinder.reset();
+        if ( m_chunkFetcher ) {
+            m_chunkFetcher->joinThreads();
+        }
     }
 
     /**
@@ -1390,16 +1401,16 @@ public:
     }
 
     void
-    setDeflateStreamCRC32s( std::unordered_map<size_t, uint32_t> crc32s )
+    setDeflateStreamCRC32s( std::unordered_map<uint64_t, uint32_t> crc32s )
     {
-        m_deflateStreamCRC32s = std::move( crc32s );
+        m_checksumVerifier.setDeflateStreamCRC32s( std::move( crc32s ) );
     }
 
     void
-    addDeflateStreamCRC32( size_t   endOfStreamOffsetInBytes,
+    addDeflateStreamCRC32( uint64_t endOfStreamOffsetInBytes,
                            uint32_t crc32 )
     {
-        m_deflateStreamCRC32s.insert_or_assign( endOfStreamOffsetInBytes, crc32 );
+        m_checksumVerifier.addDeflateStreamCRC32( endOfStreamOffsetInBytes, crc32 );
     }
 
 private:
@@ -1410,12 +1421,17 @@ private:
             return;
         }
 
-        m_chunkConfiguration.crc32Enabled = m_crc32.enabled();
+        m_chunkConfiguration.crc32Enabled = m_checksumVerifier.enabled();
         m_chunkConfiguration.windowCompressionType =
             m_keepIndex ? m_windowCompressionType : std::make_optional( CompressionType::NONE );
         /* Window sparsity only makes sense when keeping the index. */
         m_chunkConfiguration.windowSparsity = m_keepIndex && m_windowSparsity;
         m_chunkConfiguration.newlineCharacter = m_newlineCharacter;
+        m_chunkConfiguration.inflateBackend = m_inflateBackend;
+        m_chunkConfiguration.splitChunkSize =
+            m_keepIndex
+            ? m_chunkSizeInBytes
+            : std::numeric_limits<std::decay_t<decltype( m_chunkConfiguration.splitChunkSize )> >::max();
 
         m_chunkFetcher->setChunkConfiguration( m_chunkConfiguration );
     }
@@ -1423,6 +1439,10 @@ private:
     BlockFinder&
     blockFinder()  // NOLINT(misc-no-recursion)
     {
+        if ( closed() ) {
+            throw std::invalid_argument( "You may not use a closed ParallelGzipReader!" );
+        }
+
         /* This guard makes the warned-about recursion via setBlockFinderOffsets safe. */
         if ( m_blockFinder ) {
             return *m_blockFinder;
@@ -1471,7 +1491,9 @@ private:
     }
 
     void
-    gatherLineOffsets( const std::shared_ptr<const ChunkData>& chunk )
+    gatherLineOffsets( const std::shared_ptr<const ChunkData>& chunk,
+                       const size_t                            offsetInChunk = 0,
+                       const size_t                            dataToWriteSize = std::numeric_limits<size_t>::max() )
     {
         if ( !m_newlineCharacter.has_value() ) {
             return;
@@ -1480,13 +1502,41 @@ private:
         if ( !chunk ) {
             throw std::logic_error( "ParallelGzipReader::gatherLineOffsets should only be called with valid chunk!" );
         }
+        if ( chunk->configuration.newlineCharacter != m_newlineCharacter ) {
+            throw std::logic_error( "Newline character in subchunk does not match the configured one!" );
+        }
+
+        const auto chunkSize = chunk->decodedSizeInBytes;
+        if ( offsetInChunk > chunkSize ) {
+            throw std::logic_error( "Line offset range starts after the chunk!" );
+        }
+        const auto rangeEnd = offsetInChunk + std::min( dataToWriteSize, chunkSize - offsetInChunk );
+
+        const auto countNewlines =
+            [newlineCharacter = m_newlineCharacter.value()] ( const ChunkData& chunkData,
+                                                              const size_t    offset,
+                                                              const size_t    size )
+            {
+                uint64_t newlineCount{ 0 };
+                using rapidgzip::deflate::DecodedData;
+                for ( auto it = DecodedData::Iterator( chunkData, offset, size );
+                      static_cast<bool>( it ); ++it )
+                {
+                    const auto& [buffer, bufferSize] = *it;
+                    const std::string_view view{ reinterpret_cast<const char*>( buffer ), bufferSize };
+                    newlineCount += static_cast<uint64_t>( std::count( view.begin(), view.end(), newlineCharacter ) );
+                }
+                return newlineCount;
+            };
 
         for ( const auto& subchunk : chunk->subchunks() ) {
-            if ( !subchunk.newlineCount ) {
-                throw std::logic_error( "Newline count in subchunk is missing!" );
-            }
-            if ( chunk->configuration.newlineCharacter != m_newlineCharacter ) {
-                throw std::logic_error( "Newline character in subchunk does not match the configured one!" );
+            const auto subchunkBegin = subchunk.decodedOffset;
+            const auto subchunkEnd = subchunkBegin + subchunk.decodedSize;
+
+            const auto overlapBegin = std::max( subchunkBegin, offsetInChunk );
+            const auto overlapEnd = std::min( subchunkEnd, rangeEnd );
+            if ( overlapBegin >= overlapEnd ) {
+                continue;
             }
 
             const auto blockInfo = m_blockMap->getEncodedOffset( subchunk.encodedOffset );
@@ -1497,27 +1547,53 @@ private:
                 throw std::logic_error( std::move( message ).str() );
             }
 
+            const auto overlapGlobalBegin = blockInfo->decodedOffsetInBytes + ( overlapBegin - subchunkBegin );
+            const auto overlapGlobalEnd = blockInfo->decodedOffsetInBytes + ( overlapEnd - subchunkBegin );
+
             if ( m_newlineOffsets.empty() ) {
-                m_newlineOffsets.emplace_back( NewlineOffset{ 0, 0 } );
+                if ( overlapGlobalBegin != 0 ) {
+                    throw std::logic_error( "First line offset must start at decoded offset 0!" );
+                }
+                m_newlineOffsets.emplace_back( NewlineOffset{ .lineOffset = 0, .uncompressedOffsetInBytes = 0 } );
             }
 
-            const auto& lastLineCount = m_newlineOffsets.back();
-            if ( lastLineCount.uncompressedOffsetInBytes != blockInfo->decodedOffsetInBytes ) {
+            const auto& lastLineOffsets = m_newlineOffsets.back();
+            if ( overlapGlobalBegin != lastLineOffsets.uncompressedOffsetInBytes ) {
                 std::stringstream message;
                 message << "Did not find line count for preceding decompressed offset: "
-                        << formatBytes( blockInfo->decodedOffsetInBytes );
+                        << formatBytes( overlapGlobalBegin );
                 throw std::logic_error( std::move( message ).str() );
             }
 
-            m_newlineOffsets.emplace_back( NewlineOffset{
-                lastLineCount.lineOffset + subchunk.newlineCount.value(),
-                blockInfo->decodedOffsetInBytes + subchunk.decodedSize
-            } );
+            uint64_t newlineCount{ 0 };
+            if ( ( overlapBegin == subchunkBegin ) && ( overlapEnd == subchunkEnd ) && subchunk.newlineCount ) {
+                newlineCount = *subchunk.newlineCount;
+            } else {
+                /* Imported BGZF chunks may lack cached newline counts, and partial ranges need a fresh count. */
+                newlineCount = countNewlines( *chunk, overlapBegin, overlapEnd - overlapBegin );
+            }
+
+            const auto endLineOffset = lastLineOffsets.lineOffset + newlineCount;
+            if ( overlapGlobalEnd == lastLineOffsets.uncompressedOffsetInBytes ) {
+                if ( endLineOffset != lastLineOffsets.lineOffset ) {
+                    throw std::logic_error( "Got different line offset for the same uncompressed offset!" );
+                }
+                continue;
+            }
+            if ( overlapGlobalEnd < lastLineOffsets.uncompressedOffsetInBytes ) {
+                throw std::logic_error( "Got earlier chunk offset than the last processed one!" );
+            }
+            if ( endLineOffset < lastLineOffsets.lineOffset ) {
+                throw std::logic_error( "Got earlier line offset than the last processed one!" );
+            }
+
+            m_newlineOffsets.emplace_back( NewlineOffset{ .lineOffset = endLineOffset,
+                                                          .uncompressedOffsetInBytes = overlapGlobalEnd } );
         }
     }
 
     void
-    setBlockFinderOffsets( const std::map<size_t, size_t>& offsets )  // NOLINT(misc-no-recursion)
+    setBlockFinderOffsets( const std::map<uint64_t, uint64_t>& offsets )  // NOLINT(misc-no-recursion)
     {
         if ( offsets.empty() ) {
             throw std::invalid_argument( "A non-empty list of block offsets is required!" );
@@ -1537,57 +1613,6 @@ private:
         blockFinder().setBlockOffsets( std::move( encodedBlockOffsets ) );
     }
 
-    void
-    processCRC32( const std::shared_ptr<ChunkData>& chunkData,
-                  [[maybe_unused]] size_t const     offsetInBlock,
-                  [[maybe_unused]] size_t const     dataToWriteSize )
-    {
-        if ( ( m_nextCRC32ChunkOffset == 0 ) && m_blockFinder ) {
-            const auto [offset, errorCode] = m_blockFinder->get( /* block index */ 0, /* timeout */ 0 );
-            if ( offset && ( errorCode == BlockFinder::GetReturnCode::SUCCESS ) ) {
-                m_nextCRC32ChunkOffset = *offset;
-            }
-        }
-
-        if ( !m_crc32.enabled()
-             || ( m_nextCRC32ChunkOffset != chunkData->encodedOffsetInBits )
-             || chunkData->crc32s.empty() ) {
-            return;
-        }
-
-        m_nextCRC32ChunkOffset = chunkData->encodedOffsetInBits + chunkData->encodedSizeInBits;
-
-        /* As long as CRC32 is enabled, this should not happen and we filter above for !m_crc32.enabled(). */
-        if ( chunkData->crc32s.size() != chunkData->footers.size() + 1 ) {
-            throw std::logic_error( "Fewer CRC32s in chunk than expected based on the gzip footers!" );
-        }
-
-        const auto totalCRC32StreamSize = std::accumulate(
-            chunkData->crc32s.begin(), chunkData->crc32s.end(), size_t( 0 ),
-            [] ( size_t sum, const auto& calculator ) { return sum + calculator.streamSize(); } );
-        if ( totalCRC32StreamSize != chunkData->decodedSizeInBytes ) {
-            std::stringstream message;
-            message << "CRC32 computation stream size (" << formatBytes( totalCRC32StreamSize ) << ") differs from "
-                    << "chunk size: " << formatBytes( chunkData->decodedSizeInBytes ) << "!\n"
-                    << "Please open an issue or disable integrated CRC32 verification as a quick workaround.";
-            throw std::logic_error( std::move( message ).str() );
-        }
-
-        /* Process CRC32 of chunk. */
-        m_crc32.append( chunkData->crc32s.front() );
-        for ( size_t i = 0; i < chunkData->footers.size(); ++i ) {
-            const auto& footer = chunkData->footers[i];
-            const auto footerByteOffset = ceilDiv( footer.blockBoundary.encodedOffset, CHAR_BIT );
-            if ( const auto externalCRC32 = m_deflateStreamCRC32s.find( footerByteOffset );
-                 externalCRC32 != m_deflateStreamCRC32s.end() )
-            {
-                m_crc32.verify( m_crc32.crc32() );
-            } else if ( hasCRC32( chunkData->configuration.fileType ) && m_crc32.verify( footer.gzipFooter.crc32 ) ) {
-                m_verifiedCRC32Count++;
-            }
-            m_crc32 = chunkData->crc32s.at( i + 1 );
-        }
-    }
 
 private:
     uint64_t m_chunkSizeInBytes{ 4_Mi };
@@ -1595,7 +1620,7 @@ private:
 
     std::unique_ptr<SharedFileReader> m_sharedFileReader;
 
-    size_t m_currentPosition = 0;  /**< the current position as can only be modified with read or seek calls. */
+    uintmax_t m_currentPosition = 0;  /**< the current position as can only be modified with read or seek calls. */
     bool m_atEndOfFile = false;
 
     /** Benchmarking */
@@ -1603,7 +1628,6 @@ private:
     bool m_showProfileOnDestruction{ false };
     double m_writeOutputTime{ 0 };
     double m_crc32Time{ 0 };
-    uint64_t m_verifiedCRC32Count{ 0 };
 
     size_t const m_fetcherParallelization;
 
@@ -1623,6 +1647,7 @@ private:
     bool m_keepIndex{ true };
     bool m_windowSparsity{ true };
     std::optional<CompressionType> m_windowCompressionType;
+    InflateBackend m_inflateBackend{ InflateBackend::AUTOMATIC };
     std::unique_ptr<ChunkFetcher> m_chunkFetcher;
     /**
      * Note that the uncompressed offset can point to any byte offset inside the line depending on how the chunks
@@ -1635,9 +1660,7 @@ private:
     std::vector<NewlineOffset> m_newlineOffsets;
     std::optional<char> m_newlineCharacter;
 
-    CRC32Calculator m_crc32;
-    uint64_t m_nextCRC32ChunkOffset{ 0 };
-    std::unordered_map<size_t, uint32_t> m_deflateStreamCRC32s;
+    ChecksumVerifier m_checksumVerifier;
 
     bool m_indexIsImported{ false };
 };

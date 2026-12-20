@@ -4,6 +4,7 @@ include README.md
 include rapidgzip.svg
 include CHANGELOG.md
 include rapidgzip.pyx
+exclude rapidgzip.cpp
 recursive-include src/core *.hpp
 recursive-include src/filereader *.hpp
 recursive-include src/huffman *.hpp
@@ -15,6 +16,14 @@ include src/tools/ibzip2.cpp
 include src/tools/rapidgzip.cpp
 include src/external/cxxopts/LICENSE
 include src/external/cxxopts/include/cxxopts.hpp
+include src/external/libsais_prefixed.c
+include src/external/libsais_prefix.h
+include src/external/libsais/LICENSE
+include src/external/libsais/src/libsais.c
+include src/external/libsais/include/libsais.h
+include src/external/bzip2/COPYING
+recursive-include src/external/bzip2 *.c *.h
+include src/external/bzip2_version/bz_version.h
 include src/external/rpmalloc/LICENSE
 include src/external/rpmalloc/rpmalloc/malloc.c
 include src/external/rpmalloc/rpmalloc/rpmalloc.c
@@ -26,10 +35,11 @@ include src/external/zlib-ng/*.h
 include src/external/zlib-ng/*.in
 include src/external/zlib-ng/*.empty
 include src/external/zlib-ng/arch/generic/*.c
-include src/external/zlib-ng/arch/generic/*.h
+recursive-include src/external/zlib-ng/arch *.h
 recursive-include src/external/isa-l *.h
 recursive-include src/external/isa-l *.c
 recursive-include src/external/isa-l *.asm
+recursive-include src/external/isa-l *.inc
 recursive-include src/external/isa-l *.S
 recursive-exclude src/external/isa-l *crc16*
 recursive-exclude src/external/isa-l *crc64*

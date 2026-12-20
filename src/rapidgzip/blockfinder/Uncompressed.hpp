@@ -16,11 +16,11 @@ namespace rapidgzip::blockfinder
  * This function searches for uncompressed blocks. It assumes a zero byte-padding between the uncompressed deflate
  * block header and the byte-aligned file size.
  * @return An inclusive range of possible offsets. Because of the byte-padding there might be multiple valid deflate
- *         block start points. Returns std::numeric_limits<size_t>::max if nothing was found.
+ *         block start points. Returns std::numeric_limits<uint64_t>::max if nothing was found.
  */
-[[nodiscard]] inline std::pair<size_t, size_t>
+[[nodiscard]] inline std::pair<uint64_t, uint64_t>
 seekToNonFinalUncompressedDeflateBlock( gzip::BitReader& bitReader,
-                                        size_t const     untilOffset = std::numeric_limits<size_t>::max() )
+                                        uint64_t const   untilOffset = std::numeric_limits<uint64_t>::max() )
 {
     static constexpr auto DEFLATE_MAGIC_BIT_COUNT = 3U;
 
@@ -31,29 +31,27 @@ seekToNonFinalUncompressedDeflateBlock( gzip::BitReader& bitReader,
 
     try
     {
-        auto untilOffsetSizeMember =
-            untilOffset >= std::numeric_limits<size_t>::max() - MAX_PRECEDING_BYTES
-            ? std::numeric_limits<size_t>::max()
-            : untilOffset + MAX_PRECEDING_BYTES;
+        auto untilOffsetSizeMember = saturatingAddition( untilOffset, MAX_PRECEDING_BYTES );
         auto fileSize = bitReader.size();
         if ( fileSize ) {
-            untilOffsetSizeMember = std::min( untilOffsetSizeMember, *fileSize );
+            untilOffsetSizeMember = static_cast<uint64_t>( std::min<uintmax_t>( untilOffsetSizeMember, *fileSize ) );
         }
 
         const auto startOffset = bitReader.tell();
         /* Align to byte because we begin checking there instead of the deflate magic bits. */
-        const auto startOffsetByte = std::max(
-            static_cast<size_t>( BYTE_SIZE ),
-            ceilDiv( startOffset + DEFLATE_MAGIC_BIT_COUNT, BYTE_SIZE ) * BYTE_SIZE );
+        const auto startOffsetByte = static_cast<uint64_t>(
+            std::max<uintmax_t>(
+                BYTE_SIZE,
+                ceilDiv( startOffset + DEFLATE_MAGIC_BIT_COUNT, BYTE_SIZE ) * BYTE_SIZE ) );
         if ( startOffsetByte < untilOffsetSizeMember ) {
             bitReader.seekTo( startOffsetByte );
         }
 
         auto size = bitReader.read<3U * BYTE_SIZE>() << BYTE_SIZE;
-        for ( size_t offset = startOffsetByte; offset < untilOffsetSizeMember; offset += BYTE_SIZE ) {
+        for ( auto offset = startOffsetByte; offset < untilOffsetSizeMember; offset += BYTE_SIZE ) {
             /* We should be at a byte-boundary, so try reading the size. */
             size = ( size >> BYTE_SIZE ) | ( bitReader.read<BYTE_SIZE>() << 3U * BYTE_SIZE );
-            if ( LIKELY( ( ( size ^ ( size >> 16U ) ) & nLowestBitsSet<uint32_t>( 16 ) ) != 0xFFFFU ) ) [[likely]] {
+            if ( ( ( size ^ ( size >> 16U ) ) & nLowestBitsSet<uint32_t>( 16 ) ) != 0xFFFFU ) [[likely]] {
                 continue;
             }
 
@@ -64,11 +62,17 @@ seekToNonFinalUncompressedDeflateBlock( gzip::BitReader& bitReader,
              * and seek back possibly expensively to check the block header. Beware the bit order! They are
              * read and numbered from the lowest bits first, i.e., the three bits right before the size are
              * the three HIGHEST bits and the padding are the lower bits! */
+            /* The candidate at the very first byte cannot be preceded by MAX_PRECEDING_BITS bits.
+             * It would also describe the current block, not a following one, so skip it. */
+            if ( offset < MAX_PRECEDING_BITS ) {
+                bitReader.seekTo( oldOffset );
+                continue;
+            }
             bitReader.seekTo( offset - MAX_PRECEDING_BITS );
             const auto previousBits = bitReader.peek<MAX_PRECEDING_BITS>();
 
             static constexpr auto MAGIC_BITS_MASK = 0b111ULL << ( MAX_PRECEDING_BITS - DEFLATE_MAGIC_BIT_COUNT );
-            if ( LIKELY( ( previousBits & MAGIC_BITS_MASK ) != 0 ) ) [[likely]] {
+            if ( ( previousBits & MAGIC_BITS_MASK ) != 0 ) [[likely]] {
                 bitReader.seekTo( oldOffset );
                 continue;
             }
@@ -87,10 +91,10 @@ seekToNonFinalUncompressedDeflateBlock( gzip::BitReader& bitReader,
 
             bitReader.seekTo( oldOffset );
         }
-    } catch ( const gzip::BitReader::EndOfFileReached& ) {
+    } catch ( const EndOfFileReached& ) {
         /* This might happen when trying to read the 32 bits! */
     }
 
-    return std::make_pair( std::numeric_limits<size_t>::max(), std::numeric_limits<size_t>::max() );
+    return std::make_pair( std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max() );
 }
 }  // namespace rapidgzip::blockfinder

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -58,16 +59,18 @@ template<typename ResultContainer = std::vector<uint8_t> >
 compressWithZlib( const VectorView<uint8_t> toCompress,
                   const CompressionStrategy compressionStrategy = CompressionStrategy::DEFAULT,
                   const VectorView<uint8_t> dictionary = {},
-                  const ContainerFormat     containerFormat = ContainerFormat::GZIP )
+                  const ContainerFormat     containerFormat = ContainerFormat::GZIP,
+                  const int                 compressionLevel = Z_DEFAULT_COMPRESSION )
 {
-    ResultContainer output;
-    output.reserve( toCompress.size() );
+    if ( !std::in_range<uInt>( toCompress.size() ) || !std::in_range<uInt>( dictionary.size() ) ) {
+        throw std::length_error( "zlib input does not fit into its uInt size fields!" );
+    }
 
-    z_stream stream;
+    z_stream stream{};
     stream.zalloc = Z_NULL;
     stream.zfree = Z_NULL;
     stream.opaque = Z_NULL;
-    stream.avail_in = toCompress.size();
+    stream.avail_in = static_cast<uInt>( toCompress.size() );
     stream.next_in = const_cast<Bytef*>( reinterpret_cast<const Bytef*>( toCompress.data() ) );
     stream.avail_out = 0;
     stream.next_out = nullptr;
@@ -88,24 +91,41 @@ compressWithZlib( const VectorView<uint8_t> toCompress,
         break;
     }
 
-    deflateInit2( &stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
-                  windowBits, /* memLevel */ 8, static_cast<int>( compressionStrategy ) );
+    const auto initResult = ::deflateInit2(
+        &stream, compressionLevel, Z_DEFLATED, windowBits, /* memLevel */ 8, static_cast<int>( compressionStrategy ) );
+    if ( initResult != Z_OK ) {
+        throw std::runtime_error( "deflateInit2 failed with error code " + std::to_string( initResult ) );
+    }
 
     if ( !dictionary.empty() ) {
-        deflateSetDictionary( &stream, const_cast<Bytef*>( reinterpret_cast<const Bytef*>( dictionary.data() ) ),
-                              dictionary.size() );
+        const auto dictionaryResult = ::deflateSetDictionary(
+            &stream, const_cast<Bytef*>( reinterpret_cast<const Bytef*>( dictionary.data() ) ),
+            static_cast<uInt>( dictionary.size() ) );
+        if ( dictionaryResult != Z_OK ) {
+            ::deflateEnd( &stream );
+            throw std::runtime_error( "deflateSetDictionary failed with error code "
+                                      + std::to_string( dictionaryResult ) );
+        }
     }
 
-    auto status = Z_OK;
-    constexpr auto CHUNK_SIZE = 1_Mi;
-    while ( status == Z_OK ) {
-        output.resize( output.size() + CHUNK_SIZE );
-        stream.next_out = reinterpret_cast<Bytef*>( output.data() + output.size() - CHUNK_SIZE );
-        stream.avail_out = CHUNK_SIZE;
-        status = ::deflate( &stream, Z_FINISH );
+    const auto bound = ::deflateBound( &stream, static_cast<uLong>( toCompress.size() ) );
+    if ( !std::in_range<uInt>( bound ) ) {
+        ::deflateEnd( &stream );
+        throw std::length_error( "zlib output does not fit into its uInt size fields!" );
     }
-
-    deflateEnd( &stream );
+    ResultContainer output;
+    output.resize( bound );
+    stream.next_out = reinterpret_cast<Bytef*>( output.data() );
+    stream.avail_out = static_cast<uInt>( bound );
+    const auto deflateResult = ::deflate( &stream, Z_FINISH );
+    const auto endResult = ::deflateEnd( &stream );
+    if ( deflateResult != Z_STREAM_END ) {
+        throw std::runtime_error( "deflate did not finish with Z_STREAM_END but with error code "
+                                  + std::to_string( deflateResult ) );
+    }
+    if ( endResult != Z_OK ) {
+        throw std::runtime_error( "deflateEnd failed with error code " + std::to_string( endResult ) );
+    }
 
     output.resize( stream.total_out );
     output.shrink_to_fit();
@@ -124,12 +144,12 @@ class ZlibInflateWrapper
 public:
     explicit
     ZlibInflateWrapper( gzip::BitReader&& bitReader,
-                        const size_t      untilOffset = std::numeric_limits<size_t>::max() ) :
+                        const uintmax_t   untilOffset = std::numeric_limits<uintmax_t>::max() ) :
         m_bitReader( std::move( bitReader ) ),
         m_encodedStartOffset( m_bitReader.tell() ),
         m_encodedUntilOffset(
             [untilOffset] ( const auto& size ) {
-                return size ? std::min( *size, untilOffset ) : untilOffset;
+                return size ? std::min<uintmax_t>( *size, untilOffset ) : untilOffset;
             } ( m_bitReader.size() )
         )
     {
@@ -154,6 +174,11 @@ public:
     setWindow( VectorView<uint8_t> const& window )
     {
         m_setWindowSize = window.size();
+        /* zlib requires a non-null dictionary pointer even for a zero-size dictionary. An empty window is
+         * valid at a gzip/zlib stream start and there is nothing to set. */
+        if ( window.empty() ) {
+            return;
+        }
         if ( inflateSetDictionary( &m_stream, window.data(), window.size() ) != Z_OK ) {
             throw std::runtime_error( "Failed to set back-reference window in zlib!" );
         }
@@ -167,7 +192,7 @@ public:
     readStream( uint8_t* output,
                 size_t   outputSize );
 
-    [[nodiscard]] size_t
+    [[nodiscard]] uintmax_t
     tellCompressed() const
     {
         return m_bitReader.tell() - getUnusedBits();
@@ -203,6 +228,41 @@ private:
         return m_stream.avail_in * BYTE_SIZE + ( static_cast<uint32_t>( m_stream.data_type ) & 0b11'1111U );
     }
 
+    [[nodiscard]] bool
+    hasInputWithinRange()
+    {
+        if ( m_stream.avail_in > 0 ) {
+            return true;
+        }
+        if ( m_bitReader.tell() >= m_encodedUntilOffset ) {
+            return false;
+        }
+        try {
+            (void)m_bitReader.peek<1>();
+            return true;
+        } catch ( const EndOfFileReached& ) {
+            return false;
+        }
+    }
+
+    /**
+     * Running out of input in the middle of a deflate stream at the end of the file must not be reported
+     * as a successful partial read. Output-limited reads still have free space in the output buffer and
+     * exact chunks that end before the file end are validated by their exact stop offset.
+     */
+    void
+    throwIfTruncatedAtFileEnd() const
+    {
+        const auto fileSizeBits = m_bitReader.size();
+        if ( fileSizeBits
+             && ( m_stream.avail_out > 0 )
+             && ( m_bitReader.tell() >= m_encodedUntilOffset )
+             && ( m_encodedUntilOffset >= *fileSizeBits ) )
+        {
+            throw EndOfFileReached();
+        }
+    }
+
     template<size_t SIZE>
     std::array<std::byte, SIZE>
     readBytes();
@@ -218,7 +278,9 @@ private:
     {
         /* Effectively skip over some bits to align to the next byte. */
         readBytes<0>();
-        return Footer{};
+        Footer footer;
+        footer.blockBoundary.encodedOffset = tellCompressed();
+        return footer;
     }
 
     Footer
@@ -245,8 +307,8 @@ private:
 
 private:
     gzip::BitReader m_bitReader;
-    const size_t m_encodedStartOffset;
-    const size_t m_encodedUntilOffset;
+    const uintmax_t m_encodedStartOffset;
+    const uintmax_t m_encodedUntilOffset;
     std::optional<size_t> m_setWindowSize;
     bool m_needToReadHeader{ false };
 
@@ -310,8 +372,9 @@ ZlibInflateWrapper::refillBuffer()
     }
 
     /* This reads byte-wise from BitReader. */
-    m_stream.avail_in = m_bitReader.read(
-        m_buffer.data(), std::min( ( m_encodedUntilOffset - m_bitReader.tell() ) / BYTE_SIZE, m_buffer.size() ) );
+    const auto nBytesToRead = std::min<uintmax_t>(
+        ( m_encodedUntilOffset - m_bitReader.tell() ) / BYTE_SIZE, m_buffer.size() );
+    m_stream.avail_in = m_bitReader.read( m_buffer.data(), static_cast<size_t>( nBytesToRead ) );
     m_stream.next_in = reinterpret_cast<unsigned char*>( m_buffer.data() );
 }
 
@@ -325,6 +388,9 @@ ZlibInflateWrapper::readStream( uint8_t* const output,
     m_stream.total_out = 0;
 
     if ( m_needToReadHeader ) {
+        if ( !hasInputWithinRange() ) {
+            return { 0, std::nullopt };
+        }
         readHeader();
         m_needToReadHeader = false;
     }
@@ -349,6 +415,7 @@ ZlibInflateWrapper::readStream( uint8_t* const output,
          * @see https://github.com/madler/zlib/blob/09155eaa2f9270dc4ed1fa13e2b4b2613e6e4851/zlib.h#L511C68-L513C31
          */
         if ( errorCode == Z_BUF_ERROR ) {
+            throwIfTruncatedAtFileEnd();
             break;
         }
 
@@ -372,23 +439,26 @@ ZlibInflateWrapper::readStream( uint8_t* const output,
         #ifndef NDEBUG
             message << " First bytes: 0x\n";
             const auto oldOffset = m_bitReader.tell();
-            m_bitReader.seek( m_bitReader.tell() - oldUnusedBits );
-            size_t nPrintedBytes{ 0 };
-            for ( size_t offset = m_bitReader.tell();
-                  ( !m_bitReader.size() || ( offset < *m_bitReader.size() ) ) && ( nPrintedBytes < 128 );
-                  offset += BYTE_SIZE, ++nPrintedBytes )
-            {
-                if ( ( offset / BYTE_SIZE ) % 16 == 0 ) {
-                    message << '\n';
-                } else if ( ( offset / BYTE_SIZE ) % 8 == 0 ) {
-                    message << ' ';
+            if ( oldOffset >= oldUnusedBits ) {
+                m_bitReader.seek( static_cast<long long int>( oldOffset - oldUnusedBits ) );
+                size_t nPrintedBytes{ 0 };
+                for ( uintmax_t offset = m_bitReader.tell();
+                      ( !m_bitReader.size() || ( offset < *m_bitReader.size() ) ) && ( nPrintedBytes < 128 );
+                      offset += BYTE_SIZE, ++nPrintedBytes )
+                {
+                    if ( ( offset / BYTE_SIZE ) % 16 == 0 ) {
+                        message << '\n';
+                    } else if ( ( offset / BYTE_SIZE ) % 8 == 0 ) {
+                        message << ' ';
+                    }
+                    message << ' ' << std::setw( 2 ) << std::setfill( '0' ) << std::hex
+                            << m_bitReader.read<BYTE_SIZE>();
                 }
-                message << ' ' << std::setw( 2 ) << std::setfill( '0' ) << std::hex << m_bitReader.read<BYTE_SIZE>();
+                m_bitReader.seek( static_cast<long long int>( oldOffset ) );
             }
-            m_bitReader.seek( oldOffset );
         #endif
 
-            throw std::runtime_error( std::move( message ).str() );
+            throw std::domain_error( std::move( message ).str() );
         }
 
         if ( decodedSize + m_stream.total_out > outputSize ) {
@@ -399,9 +469,6 @@ ZlibInflateWrapper::readStream( uint8_t* const output,
         const auto progressedOutput = m_stream.total_out != oldTotalOut;
 
         if ( errorCode == Z_STREAM_END ) {
-            if ( ( m_stream.total_out == 0 ) && !progressedBits ) {
-                break;
-            }
             decodedSize += m_stream.total_out;
 
             /* If we started with raw deflate, then we also have to skip over the gzip footer.
@@ -409,7 +476,16 @@ ZlibInflateWrapper::readStream( uint8_t* const output,
             std::optional<Footer> footer;
             if ( m_windowFlags < 0 ) {
                 footer = readFooter();
-                readHeader();
+                const auto footerEnd = tellCompressed();
+                if ( footerEnd >= m_encodedUntilOffset ) {
+                    /* A completed stream without remaining encoded bytes is a clean end. The next call
+                     * probes for another header and returns no data at physical EOF. */
+                    m_needToReadHeader = true;
+                } else if ( hasInputWithinRange() ) {
+                    readHeader();
+                } else {
+                    m_needToReadHeader = true;
+                }
             }
 
             m_stream.next_out = output + decodedSize;
@@ -419,6 +495,7 @@ ZlibInflateWrapper::readStream( uint8_t* const output,
         }
 
         if ( !progressedBits && !progressedOutput ) {
+            throwIfTruncatedAtFileEnd();
             break;
         }
     }
@@ -442,14 +519,17 @@ ZlibInflateWrapper::readBytes()
             m_stream.next_in += stillToRemove;
             stillToRemove = 0;
         } else {
-            std::memcpy( buffer.data() + footerSize, m_stream.next_in, m_stream.avail_in );
-            footerSize += m_stream.avail_in;
+            if ( m_stream.avail_in > 0 ) {
+                std::memcpy( buffer.data() + footerSize, m_stream.next_in, m_stream.avail_in );
+                footerSize += m_stream.avail_in;
 
-            stillToRemove -= m_stream.avail_in;
+                stillToRemove -= m_stream.avail_in;
+                m_stream.next_in += m_stream.avail_in;
+            }
             m_stream.avail_in = 0;
             refillBuffer();
             if ( m_stream.avail_in == 0 ) {
-                throw gzip::BitReader::EndOfFileReached();
+                throw EndOfFileReached();
             }
         }
     }
@@ -488,10 +568,9 @@ ZlibInflateWrapper::readZlibFooter()
     const auto footerBuffer = readBytes<4U>();
     zlib::Footer footer;
 
-    /* Get Adler32 machine-endian-agnostically. */
+    /* The zlib Adler-32 is stored in big-endian byte order, in contrast to the gzip footer. */
     for ( auto i = 0U; i < 4U; ++i ) {
-        const auto subbyte = static_cast<uint8_t>( footerBuffer[i] );
-        footer.adler32 += static_cast<uint32_t>( subbyte ) << ( i * BYTE_SIZE );
+        footer.adler32 = ( footer.adler32 << BYTE_SIZE ) | static_cast<uint8_t>( footerBuffer[i] );
     }
 
     Footer result;
@@ -576,6 +655,10 @@ ZlibInflateWrapper::readHeader()
             refillBuffer();
         }
 
+        if ( gzipHeader.done == 0 ) {
+            throw EndOfFileReached();
+        }
+
         if ( m_stream.next_out != oldNextOut ) {
             throw std::logic_error( "Zlib wrote some output even though we only wanted to read the gzip header!" );
         }
@@ -583,16 +666,17 @@ ZlibInflateWrapper::readHeader()
     }
     case FileType::ZLIB:
     {
-        const auto& [header, error] = zlib::readHeader( [this] () {
-            return static_cast<uint64_t>( readBytes<1U>().front() );
-        } );
+        const auto& [header, error] = zlib::readHeader(
+            [this] () { return static_cast<uint64_t>( readBytes<1U>().front() ); } );
         if ( error == Error::END_OF_FILE ) {
-            return;
+            /* Still reset the stream below. Else, it would stay in the DONE state and inflate would return
+             * Z_STREAM_END again without making any progress. */
+            break;
         }
         if ( error != Error::NONE ) {
             std::stringstream message;
             message << "Error reading zlib header: " << toString( error );
-            throw std::logic_error( std::move( message ).str() );
+            throw std::domain_error( std::move( message ).str() );
         }
         break;
     }

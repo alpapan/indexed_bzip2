@@ -2,7 +2,7 @@
 
 package:
   name: indexed_bzip2
-  version: 1.7.0
+  version: 2.1.0
   #version: {{ data.get('version') }}  # Broken -.-
 
 # 'git_url' has the problem that I cannot specify a subfolder for the setup.py.
@@ -42,6 +42,8 @@ about:
   license_file:
    - LICENSE-APACHE
    - LICENSE-MIT
+   - src/external/bzip2/COPYING
+   - src/external/libsais/LICENSE
   summary: {{ data.get('description') }}
 
 extra:

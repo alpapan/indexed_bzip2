@@ -2,8 +2,13 @@
 
 # Should be run from build folder
 
+set -o pipefail
+
 
 IBZIP2='src/tools/ibzip2'
+if [[ -f "${IBZIP2}.exe" ]]; then
+    IBZIP2="${IBZIP2}.exe"
+fi
 export IBZIP2
 
 
@@ -15,10 +20,22 @@ function commandExists() {
 }
 
 
+function computeMd5() {
+    if commandExists md5sum; then
+        md5sum | cut -d' ' -f1
+    elif commandExists md5; then
+        md5 -q
+    else
+        echoerr "Could not find md5sum or md5!"
+        return 1
+    fi
+}
+
+
 # Not using md5sum --quiet --check "$md5File" because that didn't work on Windows because of the line ending.
 function checkMd5() {
-    local realMd5=$( md5sum )
-    realMd5=${realMd5% *}
+    local realMd5
+    realMd5=$( computeMd5 ) || return 1
     expectedMd5=$( sed 's| .*||' -- "$1" )
     [[ "$realMd5" == "$expectedMd5" ]]
 }
@@ -76,14 +93,72 @@ if [[ ! -x "$IBZIP2" ]]; then
 fi
 
 
-export -f echoerr commandExists checkBz2Md5
+export -f echoerr commandExists computeMd5 checkMd5 checkBz2Md5
 
-find ../src/external/bzip2-tests -type f -name '*.bz2' -print0 | xargs -0 -n 1 -I {} bash -c 'checkBz2Md5 "$@"' bash {}
+# Exercise the index paths, which open all files before the decoder starts.
+# Use a build-relative temporary directory. mktemp -d under Git Bash can return MSYS paths that
+# the native Windows executable cannot open consistently.
+tmpFolder="$( pwd )/testIbzip2-tmp"
+rm -rf "$tmpFolder"
+mkdir -p "$tmpFolder"
+trap 'rm -rf "$tmpFolder"' EXIT
+$IBZIP2 -d -f -o "$tmpFolder/base64" --export-index "$tmpFolder/base64.index" ../src/tests/data/base64-256KiB.bz2
+status=$?
+if [[ $status -ne 0 ]]; then
+    echoerr "Exporting an index failed with status $status!"
+    ls -l "$tmpFolder" || true
+    exit 1
+fi
+if [[ "$( wc -c < "$tmpFolder/base64" )" -ne 262144 ]]; then
+    echoerr 'Decompressing with index export produced the wrong size!'
+    exit 1
+fi
+if ! cat ../src/tests/data/base64-256KiB.bz2 | $IBZIP2 -L "$tmpFolder/offsets" > /dev/null; then
+    echoerr 'Exporting an index from stdin failed!'
+    exit 1
+fi
+if [[ ! -s "$tmpFolder/offsets" ]]; then
+    echoerr 'Exporting an index from stdin produced an empty file!'
+    exit 1
+fi
+
+# The direct block-offset listing requires a seekable input and --force for an existing output.
+if ! $IBZIP2 -l "$tmpFolder/compressed-offsets" ../src/tests/data/base64-256KiB.bz2; then
+    echoerr 'Listing compressed offsets failed!'
+    exit 1
+fi
+if [[ ! -s "$tmpFolder/compressed-offsets" ]]; then
+    echoerr 'Listing compressed offsets produced an empty file!'
+    exit 1
+fi
+if $IBZIP2 -l "$tmpFolder/compressed-offsets" ../src/tests/data/base64-256KiB.bz2 > /dev/null 2>&1; then
+    echoerr 'Listing compressed offsets should require --force when the output exists!'
+    exit 1
+fi
+if ! $IBZIP2 -f -l "$tmpFolder/compressed-offsets" ../src/tests/data/base64-256KiB.bz2; then
+    echoerr 'Listing compressed offsets with --force failed!'
+    exit 1
+fi
+if cat ../src/tests/data/base64-256KiB.bz2 | $IBZIP2 -l "$tmpFolder/stdin-offsets" > /dev/null 2>&1; then
+    echoerr 'Listing compressed offsets from non-seekable stdin should fail!'
+    exit 1
+fi
+
+BZIP2_TESTS_DIR=../src/external/bzip2-tests
+if [[ -d "$BZIP2_TESTS_DIR" ]]; then
+    find "$BZIP2_TESTS_DIR" -type f -name '*.bz2' -print0 | xargs -0 -I {} bash -c 'checkBz2Md5 "$@"' bash {}
+    status=$?
+else
+    echoerr "Could not find $BZIP2_TESTS_DIR, so will skip the corpus tests."
+    status=0
+fi
 # If any invocation of the command exits with a status of 255, xargs will stop immediately without reading any further input.
 # An error message is issued on stderr when this happens.
 # Exit status 123 if any invocation of the command exited with status 1-125
-if [[ $? -eq 0 ]]; then
+if [[ $status -eq 0 ]]; then
     echoerr -e '\n\e[32mAll tests successful!\e[0m'
+    exit 0
 else
     echoerr -e '\n\e[31mSome of the tests failed!\e[0m'
+    exit 1
 fi

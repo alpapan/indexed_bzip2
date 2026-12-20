@@ -150,7 +150,7 @@ constexpr uint8_t OPTIMAL_NEXT_DEFLATE_LUT_SIZE = 15;
  * to fix compilation issues.
  */
 template<>
-constexpr std::array<int8_t, 1U << 15U> NEXT_DYNAMIC_DEFLATE_CANDIDATE_LUT<15U> = {
+inline constexpr std::array<int8_t, 1U << 15U> NEXT_DYNAMIC_DEFLATE_CANDIDATE_LUT<15U> = {
     #include "NEXT_DYNAMIC_DEFLATE_CANDIDATE_LUT_15.csv"
 };
 
@@ -161,14 +161,14 @@ constexpr std::array<int8_t, 1U << 15U> NEXT_DYNAMIC_DEFLATE_CANDIDATE_LUT<15U> 
  * The idea is that fixed huffman blocks should be very rare and uncompressed blocks can be found very fast in a
  * separate run over the data (to be implemented).
  *
- * @param untilOffset All returned matches will be smaller than this offset or `std::numeric_limits<size_t>::max()`.
+ * @param untilOffset All returned matches will be smaller than this offset or `std::numeric_limits<uint64_t>::max()`.
  */
 template<uint8_t CACHED_BIT_COUNT = OPTIMAL_NEXT_DEFLATE_LUT_SIZE>
-[[nodiscard]] size_t
+[[nodiscard]] uint64_t
 seekToNonFinalDynamicDeflateBlock( gzip::BitReader& bitReader,
-                                   size_t const     untilOffset = std::numeric_limits<size_t>::max() )
+                                   uint64_t const   untilOffset = std::numeric_limits<uint64_t>::max() )
 {
-    const auto oldOffset = bitReader.tell();
+    const auto oldOffset = static_cast<uint64_t>( bitReader.tell() );
 
     try
     {
@@ -190,7 +190,7 @@ seekToNonFinalDynamicDeflateBlock( gzip::BitReader& bitReader,
                        "It must fit into 64-bit and it also must fit the largest possible jump in the LUT." );
         auto bitBufferPrecodeBits = bitReader.read<ALL_PRECODE_BITS>();
 
-        for ( size_t offset = oldOffset; offset < untilOffset; ) {
+        for ( auto offset = oldOffset; offset < untilOffset; ) {
             auto nextPosition = NEXT_DYNAMIC_DEFLATE_CANDIDATE_LUT<CACHED_BIT_COUNT>[bitBufferForLUT];
             const auto bitsToLoad = std::abs( nextPosition );
 
@@ -207,7 +207,7 @@ seekToNonFinalDynamicDeflateBlock( gzip::BitReader& bitReader,
 
                 const auto precodeError = PrecodeCheck::CountAllocatedLeaves::checkPrecode( next4Bits, next57Bits );
 
-                if ( UNLIKELY( precodeError == Error::NONE ) ) [[unlikely]] {
+                if ( precodeError == Error::NONE ) [[unlikely]] {
                 #ifndef NDEBUG
                     const auto oldTell = bitReader.tell();
                 #endif
@@ -231,7 +231,7 @@ seekToNonFinalDynamicDeflateBlock( gzip::BitReader& bitReader,
                     /* Note that the precode should never fail to initialize because checkPrecode
                      * already returned successful! */
                     LiteralAndDistanceCLBuffer literalCL{};
-                    if ( LIKELY( error == Error::NONE ) ) [[likely]] {
+                    if ( error == Error::NONE ) [[likely]] {
                         bitReader.seekTo( offset + 13 + 4 + codeLengthCount * PRECODE_BITS );
                         error = readDistanceAndLiteralCodeLengths(
                             literalCL, bitReader, precodeHC, literalCodeCount + distanceCodeCount );
@@ -240,21 +240,21 @@ seekToNonFinalDynamicDeflateBlock( gzip::BitReader& bitReader,
                         bitReader.seekTo( offset + 13 + ALL_PRECODE_BITS );
                     }
 
-                    if ( UNLIKELY( literalCL[deflate::END_OF_BLOCK_SYMBOL] == 0 ) ) [[unlikely]] {
+                    if ( literalCL[deflate::END_OF_BLOCK_SYMBOL] == 0 ) [[unlikely]] {
                         error = Error::INVALID_CODE_LENGTHS;
                     }
 
                     /* Check distance code lengths. */
-                    if ( UNLIKELY( error == Error::NONE ) ) [[unlikely]] {
+                    if ( error == Error::NONE ) [[unlikely]] {
                         if ( !checkHuffmanCodeLengths<MAX_CODE_LENGTH>(
-                            VectorView<uint8_t>( literalCL.data() + literalCodeCount, distanceCodeCount ) )
-                            || !checkHuffmanCodeLengths<MAX_CODE_LENGTH>(
-                            VectorView<uint8_t>( literalCL.data(), literalCodeCount ) ) ) {
+                                 VectorView<uint8_t>( literalCL.data() + literalCodeCount, distanceCodeCount ) )
+                             || !checkHuffmanCodeLengths<MAX_CODE_LENGTH>(
+                                 VectorView<uint8_t>( literalCL.data(), literalCodeCount ) ) ) {
                             error = Error::INVALID_CODE_LENGTHS;
                         }
                     }
 
-                    if ( UNLIKELY( error == Error::NONE ) ) [[unlikely]] {
+                    if ( error == Error::NONE ) [[unlikely]] {
                         /* Testing decoding is not necessary because the Huffman canonical check is already very strong!
                          * Decoding up to 8 KiB like in pugz only impedes performance and it is harder to reuse that
                          * already decoded data if we do decide that it is a valid block. The number of checks during
@@ -290,10 +290,10 @@ seekToNonFinalDynamicDeflateBlock( gzip::BitReader& bitReader,
 
             offset += bitsToLoad;
         }
-    } catch ( const gzip::BitReader::EndOfFileReached& ) {
+    } catch ( const EndOfFileReached& ) {
         /* This might happen when calling readDynamicHuffmanCoding quite some bytes before the end! */
     }
 
-    return std::numeric_limits<size_t>::max();
+    return std::numeric_limits<uint64_t>::max();
 }
 }  // rapidgzip::blockfinder

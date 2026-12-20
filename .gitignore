@@ -7,12 +7,15 @@ tools/*
 tests/*
 !tests/*.*
 
+test-files
 worktrees/
 *mimi*
 
 # Temporary files created by testBz2.py
 Bzip2TestParameters(*
 *.index.sqlite
+tmp/
+venvs/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -24,7 +27,7 @@ __pycache__/
 
 # Distribution / packaging
 .Python
-build/
+build*/
 develop-eggs/
 dist/
 downloads/
@@ -36,6 +39,7 @@ parts/
 sdist/
 var/
 wheels/
+wheelhouse/
 *.egg-info/
 .installed.cfg
 *.egg
@@ -174,6 +178,11 @@ latex.out/
 *.idx
 *.ilg
 *.ind
+
+*.cast
+*.asciinema.jsonl
+
+python/**/*.asm
 
 # Audit trail written by the pre-commit hook - committed by design.
 !.audit/*.log

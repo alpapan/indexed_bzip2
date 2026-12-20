@@ -12,6 +12,7 @@
 
 #include "common.hpp"
 
+
 namespace rapidgzip
 {
 inline void
@@ -37,7 +38,7 @@ fillWithRandomData( void* const  data,
             x = randomEngine();
         }
         const auto nBytesToWrite = std::min<uint64_t>( buffer.size() * sizeof( buffer[0] ), size - nBytesWritten );
-        std::memcpy( reinterpret_cast<char*>( data ) + nBytesWritten, buffer.data(), nBytesToWrite);
+        std::memcpy( reinterpret_cast<char*>( data ) + nBytesWritten, buffer.data(), nBytesToWrite );
         nBytesWritten += nBytesToWrite;
     }
 }
@@ -91,6 +92,17 @@ createRandomBase64( const std::string& filePath,
     for ( size_t i = 0; i < fileSize; ++i ) {
         file << ( ( i + 1 == fileSize ) || ( ( i + 1 ) % 77 == 0 )
                   ? '\n' : BASE64_SYMBOLS[static_cast<size_t>( rand() ) % BASE64_SYMBOLS.size()] );
+    }
+}
+
+
+template<typename Container>
+void
+fillWithRandomBase64Base64Data( Container& container )
+{
+    std::mt19937_64 randomEngine( 0 );
+    for ( auto& x : container ) {
+        x = static_cast<std::byte>( BASE64_SYMBOLS[static_cast<size_t>( randomEngine() ) % BASE64_SYMBOLS.size()] );
     }
 }
 
@@ -158,8 +170,32 @@ createRandomWords( const std::string& filePath,
     std::ofstream file{ filePath, std::ios_base::out | std::ios_base::binary };
     for ( size_t i = 0; i < fileSize; ) {
         const auto iWord = static_cast<size_t>( rand() ) % words.size();
-        file.write( words[iWord].data(), words[iWord].size() );
-        i += words[iWord].size();
+        const auto sizeToWrite = std::min( words[iWord].size(), fileSize - i );
+        file.write( words[iWord].data(), sizeToWrite );
+        i += sizeToWrite;
+    }
+}
+
+
+template<typename Container>
+void
+fillWithRandomBackreferenceData( Container& container,
+                                 size_t     initialRandomSize = 32_Ki )
+{
+    std::mt19937_64 randomEngine( 1 );
+    for ( auto& x : container ) {
+        x = static_cast<std::byte>( randomEngine() );
+    }
+
+    const auto initialSize = std::min<size_t>( initialRandomSize, container.size() );
+    for ( size_t i = initialSize; i < container.size(); ) {
+        const auto distance = 1 + randomEngine() % initialSize;
+        const auto length = std::min<size_t>( 4 + randomEngine() % 255, container.size() - i );
+        if ( length > distance ) {
+            continue;
+        }
+        std::memcpy( container.data() + i, container.data() + ( i - distance ), length );
+        i += length;
     }
 }
 }  // namespace rapidgzip

@@ -62,7 +62,7 @@ public:
 
         m_nextSymbol = NONE_SYMBOL;
 
-#if 1
+    #if 1
         /**
          * Size and decompressed base64 bandwidths:
          * @verbatim
@@ -182,7 +182,7 @@ public:
             }
         }
 
-#else
+    #else
 
         std::array<Symbol, 2> symbols = { NONE_SYMBOL, NONE_SYMBOL };
         size_t symbolSize = 0;
@@ -257,7 +257,7 @@ public:
 
         fillCache( 0, 0 );
 
-#endif
+    #endif
 
         //const auto t1 = now();
         //std::cerr << "Creating Huffman LUT took " << duration(t0,t1) << " s\n";
@@ -303,7 +303,7 @@ public:
             symbol1 &= nLowestBitsSet<Symbol, LENGTH_SHIFT>();
 
             return symbol1;
-        } catch ( const gzip::BitReader::EndOfFileReached& ) {
+        } catch ( const EndOfFileReached& ) {
             /* Should only happen at the end of the file and probably not even there
              * because the gzip footer should be longer than the peek length. */
             return BaseType::decode( bitReader );
@@ -318,6 +318,6 @@ private:
      * because we want to store the code length sum for both symbols in only the first symbol.
      * Using std::array<std::array<Symbol, 2>, ( 1UL << CACHED_BIT_COUNT )> instead of a one-dimensional array
      * with the same size reduces speed for base64.gz by 10%! */
-    alignas( 8 ) std::array<Symbol, 2 * ( 1UL << MAX_CODE_LENGTH )> m_doubleCodeCache{};
+    alignas( 64 ) std::array<Symbol, 2 * ( 1UL << MAX_CODE_LENGTH )> m_doubleCodeCache{};
 };
 }  // namespace rapidgzip

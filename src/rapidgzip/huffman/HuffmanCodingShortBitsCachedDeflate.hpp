@@ -76,7 +76,7 @@ public:
                 cacheEntry.symbolOrLength = static_cast<uint8_t>( symbol );
                 cacheEntry.distance = 0;
                 insertIntoCache( reversedCode, cacheEntry );
-            } else if ( UNLIKELY( symbol == END_OF_BLOCK_SYMBOL /* 256 */ ) ) [[unlikely]] {
+            } else if ( symbol == END_OF_BLOCK_SYMBOL /* 256 */ ) [[unlikely]] {
                 cacheEntry.distance = 0xFFFFU;
                 insertIntoCache( reversedCode, cacheEntry );
             } else if ( symbol <= 264U ) {
@@ -123,6 +123,12 @@ public:
     decode( BitReader&                   bitReader,
             const DistanceHuffmanCoding& distanceHC ) const
     {
+        /* An all-zero alphabet has no symbols. The fixed-size LUT peek is safe, but the EOF fallback would
+         * dereference an empty optional. */
+        if ( this->m_maxCodeLength == 0 ) [[unlikely]] {
+            throw Error::INVALID_HUFFMAN_CODE;
+        }
+
         try {
             const auto cacheEntry = m_codeCache[bitReader.peek( m_lutBitsCount )];
             if ( cacheEntry.bitsToSkip == 0 ) {
@@ -133,10 +139,14 @@ public:
                 return interpretSymbol( bitReader, distanceHC, cacheEntry.symbolOrLength + 257U );
             }
             return cacheEntry;
-        } catch ( const typename BitReader::EndOfFileReached& ) {
+        } catch ( const EndOfFileReached& ) {
             /* Should only happen at the end of the file and probably not even there
              * because the bzip2 footer (EOS block) should be longer than the peek length. */
-            return interpretSymbol( bitReader, distanceHC, BaseType::decode( bitReader ).value() );
+            const auto decoded = BaseType::decode( bitReader );
+            if ( !decoded ) [[unlikely]] {
+                throw Error::INVALID_HUFFMAN_CODE;
+            }
+            return interpretSymbol( bitReader, distanceHC, *decoded );
         }
     }
 
@@ -183,12 +193,12 @@ private:
             return cacheEntry;
         }
 
-        if ( UNLIKELY( symbol == END_OF_BLOCK_SYMBOL /* 256 */ ) ) [[unlikely]] {
+        if ( symbol == END_OF_BLOCK_SYMBOL /* 256 */ ) [[unlikely]] {
             cacheEntry.distance = 0xFFFFU;
             return cacheEntry;
         }
 
-        if ( UNLIKELY( symbol > 285 ) ) [[unlikely]] {
+        if ( symbol > 285 ) [[unlikely]] {
             throw Error::INVALID_HUFFMAN_CODE;
         }
 

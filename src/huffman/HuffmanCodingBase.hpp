@@ -48,11 +48,11 @@ protected:
     {
         static_assert( std::is_unsigned_v<HuffmanCode>, "Huffman code type must be unsigned" );
 
-        if ( UNLIKELY( codeLengths.empty() ) ) [[unlikely]] {
+        if ( codeLengths.empty() ) [[unlikely]] {
             return Error::EMPTY_ALPHABET;
         }
 
-        if ( UNLIKELY( codeLengths.size() > MAX_SYMBOL_COUNT ) ) [[unlikely]] {
+        if ( codeLengths.size() > MAX_SYMBOL_COUNT ) [[unlikely]] {
             throw std::invalid_argument( "The range of the symbol type cannot represent the implied alphabet!" );
         }
 
@@ -61,7 +61,7 @@ protected:
         m_maxCodeLength = getMax( codeLengths );
 
         m_minCodeLength = getMinPositive( codeLengths );
-        if ( UNLIKELY( m_maxCodeLength > MAX_CODE_LENGTH ) ) [[unlikely]] {
+        if ( m_maxCodeLength > MAX_CODE_LENGTH ) [[unlikely]] {
             throw std::invalid_argument( "The range of the code type cannot represent the given code lengths!" );
         }
 
@@ -103,7 +103,7 @@ protected:
 
         if constexpr ( CHECK_OPTIMALITY ) {
             if ( ( ( nonZeroCount == 1 ) && ( unusedSymbolCount != ( 1U << m_maxCodeLength ) ) ) ||
-                 ( ( nonZeroCount >  1 ) && ( unusedSymbolCount != 0 ) ) ) {
+                 ( ( nonZeroCount > 1 ) && ( unusedSymbolCount != 0 ) ) ) {
                 return Error::BLOATING_HUFFMAN_CODING;
             }
         }
@@ -220,6 +220,11 @@ checkHuffmanCodeLengths( const CodeLengths& codeLengths )
 {
     size_t virtualLeafCount{ 0 };
     for ( const auto codeLength : codeLengths ) {
+        /* Reject out-of-range lengths before shifting. Otherwise MAX_CODE_LENGTH - codeLength is negative
+         * and the shift is undefined behavior. */
+        if ( codeLength > MAX_CODE_LENGTH ) {
+            return false;
+        }
         virtualLeafCount += codeLength > 0 ? 1U << ( MAX_CODE_LENGTH - codeLength ) : 0U;
     }
 

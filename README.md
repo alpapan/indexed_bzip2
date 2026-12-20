@@ -1,37 +1,39 @@
 <div align="center">
 
-![](https://raw.githubusercontent.com/mxmlnkn/indexed_bzip2/master/results/librapidarchive.svg)
+![](https://raw.githubusercontent.com/mxmlnkn/librapidarchive/HEAD/results/librapidarchive.svg)
 
 # Parallel Random Access to bzip2, gzip (and hopefully more in the future)
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](http://opensource.org/licenses/MIT)
-[![C++ Code Checks](https://github.com/mxmlnkn/indexed_bzip2/actions/workflows/test-cpp.yml/badge.svg)](https://github.com/mxmlnkn/indexed_bzip2/actions/workflows/test-cpp.yml)
-[![codecov](https://codecov.io/gh/mxmlnkn/indexed_bzip2/branch/master/graph/badge.svg?token=94ZD4UTZQW)](https://codecov.io/gh/mxmlnkn/indexed_bzip2)
-![C++17](https://img.shields.io/badge/C++-17-blue.svg)
+[![C++ Code Checks](https://github.com/mxmlnkn/librapidarchive/actions/workflows/test-cpp.yml/badge.svg)](https://github.com/mxmlnkn/librapidarchive/actions/workflows/test-cpp.yml)
+![C++20](https://img.shields.io/badge/C++-20-blue.svg)
 [![Discord](https://img.shields.io/discord/783411320354766878?label=discord)](https://discord.gg/Wra6t6akh2)
 [![Telegram](https://img.shields.io/badge/Chat-Telegram-%2330A3E6)](https://t.me/joinchat/FUdXxkXIv6c4Ib8bgaSxNg)
 
 </div>
 
-This repository contains the code for the [`indexed_bzip2`](python/indexed_bzip2) and [`rapidgzip`](https://github.com/mxmlnkn/rapidgzip) Python modules.
+This repository contains the code for the [`indexed_bzip2`](python/indexed_bzip2) / `ibzip2` and [`rapidgzip`](https://github.com/mxmlnkn/rapidgzip) Python modules.
 Both are built upon the same basic architecture to enable block-parallel decoding based on prefetching and caching.
 
 <div align="center">
 
 # rapidgzip
 
-[![Changelog](https://img.shields.io/badge/Changelog-Markdown-blue)](https://github.com/mxmlnkn/rapidgzip/blob/main/CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/Changelog-Markdown-blue)](https://github.com/mxmlnkn/librapidarchive/blob/HEAD/python/rapidgzip/CHANGELOG.md)
 [![PyPI version](https://badge.fury.io/py/rapidgzip.svg)](https://badge.fury.io/py/rapidgzip)
 [![Python Version](https://img.shields.io/pypi/pyversions/rapidgzip)](https://pypi.org/project/rapidgzip/)
 [![PyPI Platforms](https://img.shields.io/badge/pypi-linux%20%7C%20macOS%20%7C%20Windows-brightgreen)](https://pypi.org/project/rapidgzip/)
 [![Downloads](https://static.pepy.tech/badge/rapidgzip/month)](https://pepy.tech/project/rapidgzip)
 
-![](https://raw.githubusercontent.com/mxmlnkn/indexed_bzip2/master/results/asciinema/rapidgzip-comparison.gif)
+![](https://raw.githubusercontent.com/mxmlnkn/librapidarchive/HEAD/results/asciinema/rapidgzip-ibzip2-comparison.gif)
 
 </div>
 
 This module provides: 
- - a `rapidgzip` command line tool for parallel decompression of gzip files with a similar command line interface to `gzip` so that it can be used as a replacement.
+ - a `rapidgzip` command line tool for parallel decompression of gzip files and parallel BGZF
+   compression with a similar command line interface to `gzip` so that it can be used as a replacement.
+   Use `rapidgzip -z -P N --block-size KiB input` to create BGZF, the recommended format for parallel
+   decompression and seeking. BGZF's 16-bit block-size field limits the uncompressed block size to 64 KiB.
  - a `rapidgzip.open` Python method for reading and seeking inside gzip files using multiple threads for a speedup of **21** over the built-in gzip module using a 12-core processor.
 
 The random seeking support is similar to the one provided by [indexed_gzip](https://github.com/pauldmccarthy/indexed_gzip), and the parallel capabilities are effectively a working version of [pugz](https://github.com/Piezoid/pugz), which is only a concept and only works with a limited subset of file contents, namely non-binary (ASCII characters 0 to 127) compressed files.
@@ -53,9 +55,9 @@ The author's version can be found [here](<results/paper/Knespel, Brunst - 2023 -
 
 <div align="center">
 
-# indexed_bzip2
+# indexed_bzip2 / ibzip2
 
-[![Changelog](https://img.shields.io/badge/Changelog-Markdown-blue)](https://github.com/mxmlnkn/indexed_bzip2/blob/master/python/indexed_bzip2/CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/Changelog-Markdown-blue)](https://github.com/mxmlnkn/librapidarchive/blob/HEAD/python/indexed_bzip2/CHANGELOG.md)
 [![PyPI version](https://badge.fury.io/py/indexed-bzip2.svg)](https://badge.fury.io/py/indexed-bzip2)
 [![Python Version](https://img.shields.io/pypi/pyversions/indexed_bzip2)](https://pypi.org/project/indexed-bzip2/)
 [![PyPI Platforms](https://img.shields.io/badge/pypi-linux%20%7C%20macOS%20%7C%20Windows-brightgreen)](https://pypi.org/project/indexed-bzip2/)
@@ -67,18 +69,22 @@ The author's version can be found [here](<results/paper/Knespel, Brunst - 2023 -
 </div>
 
 This module provides:
-  - an `ibzip2` command line tool to decompress bzip2 files in parallel with a similar command line interface to `bzip2` so that it can be used as a replacement.
-  - an `ibzip2.open` Python method for reading and seeking inside bzip2 files using multiple threads for a speedup of **6** over the built-in bzip2 module using a 12-core processor.
+  - an `ibzip2` command line tool to decompress bzip2 files in parallel and to compress them in parallel with a similar command line interface to `bzip2` so that it can be used as a replacement.
+    `ibzip2 -z -P N --level 9 input` writes concatenated independent bzip2 streams, which GNU bzip2 and `ibzip2` accept as one file.
+  - an `ibzip2.open` Python method for reading and seeking inside bzip2 files using multiple threads, reaching more than **30x** the bandwidth of Python's built-in `bz2` module on Silesia-20x and CTU-13 on a 12-core / 24-thread processor.
+    Compared with 1.7.0, the 2.0.0 decoder is **2-8x** faster depending on dataset and thread count.
 
-The parallel decompression capabilities are similar to [lbzip2](https://lbzip2.org/) but with a more permissive license and with support to be used as a library with random seeking capabilities similar to [seek-bzip2](https://github.com/galaxyproject/seek-bzip2).
+The parallel decompression capabilities are similar to [lbzip2](https://github.com/kjn/lbzip2) but with a more permissive license and with support to be used as a library with random seeking capabilities similar to [seek-bzip2](https://github.com/galaxyproject/seek-bzip2).
 
-| Module                                  | Runtime / s | Bandwidth / (MB/s) | Speedup |
-|-----------------------------------------|-------------|--------------------|---------|
-| bz2                                     | 386         |  5.2               | 1       |
-| indexed_bzip2 with parallelization = 1  | 472         |  4.2               | 0.8     |
-| indexed_bzip2 with parallelization = 2  | 265         |  7.6               | 1.5     |
-| indexed_bzip2 with parallelization = 12 |  64         | 31.4               | 6.1     |
-| indexed_bzip2 with parallelization = 24 |  63         | 31.8               | 6.1     |
+<div align="center">
+
+![Concatenated Silesia bzip2 decoding benchmark](https://raw.githubusercontent.com/mxmlnkn/librapidarchive/HEAD/results/benchmarks/indexed_bzip2-2.0.0/data-2026-11-16/Ryzen-9-3900X-silesia-20x.png)
+
+</div>
+
+The plot compares `indexed_bzip2` 2.0.0 with 1.7.0 and the usual reference decoders on 20x concatenated Silesia dataset on an AMD Ryzen 9 3900X with 12 physical cores and 24 hardware threads. The concatenation is necessary because Silesia alone is too small to show scaling for large datasets as it takes less than a second to decompress.
+
+[**See here for the full benchmarks over more datasets and processors.**](results/benchmarks/indexed_bzip2-2.0.0/README.md)
 
 [**See here for the extended Readme.**](python/indexed_bzip2#readme)
 
@@ -86,12 +92,12 @@ The parallel decompression capabilities are similar to [lbzip2](https://lbzip2.o
 # Naming
 
 The CMake options have been prefixed with `librapidarchive`.
-This [difficult decision](https://github.com/mxmlnkn/indexed_bzip2/pull/22#discussion_r2249989703) came about because neither `RAPIDGZIP_` nor `IBZIP2_` would have made sense.
+This [difficult decision](https://github.com/mxmlnkn/librapidarchive/pull/22#discussion_r2249989703) came about because neither `RAPIDGZIP_` nor `IBZIP2_` would have made sense.
 I needed an umbrella name for both, and possibly further compression formats such as LZ4 and ZIP in the future.
 I aim for something akin to [libarchive](https://github.com/libarchive/libarchive), but with support for parallelized decompression and constant-time seeking instead of streaming extraction because it is to be used as a backend for [ratarmount](https://github.com/mxmlnkn/ratarmount).
 
 The project started inside the [ratarmount](https://github.com/mxmlnkn/ratarmount) as a random-seekable bzip2 backend.
-After troubles with compiling a Python C-extension and after noticing that this backend might also find usage on its own, I created the [`indexed_bzip2`](https://github.com/mxmlnkn/indexed_bzip2) repository, following the naming scheme of [`indexed_gzip`](https://github.com/pauldmccarthy/indexed_gzip) to make it easily discoverable, e.g., in the PyPI search.
+After troubles with compiling a Python C-extension and after noticing that this backend might also find usage on its own, I created the [`indexed_bzip2`](https://github.com/mxmlnkn/librapidarchive) repository, following the naming scheme of [`indexed_gzip`](https://github.com/pauldmccarthy/indexed_gzip) to make it easily discoverable, e.g., in the PyPI search.
 After adding novel parallelized and seekable gzip decompression support and shortly before publishing the [paper](https://doi.org/10.1145/3588195.3592992), I split off yet another repository and project called [rapidgzip](https://github.com/mxmlnkn/rapidgzip), which became more well-known than `indexed_bzip2`.
 
 Reasons for not including `rapidgzip` in `indexed_bzip2`:
@@ -133,3 +139,10 @@ at your option.
 Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
 additional terms or conditions.
+
+# AI disclosure
+
+Parts of the indexed_bzip2 2.0.0 work, including code, tests, benchmark tooling, plots, and documentation,
+were generated with AI assistance (DeepSeek V4.1 Flash) and reviewed by the maintainer. The AI-generated
+performance reports, including failed experiments, are under [`results/ai`](results/ai). As before, correctness
+is checked by the test suite, fuzzing, ASAN/UBSAN/TSan, and checksum comparisons against reference decoders.

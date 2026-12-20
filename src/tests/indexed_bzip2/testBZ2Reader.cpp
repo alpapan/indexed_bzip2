@@ -1,255 +1,123 @@
 #include <algorithm>
+#include <array>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
+#include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <core/common.hpp>
 #include <core/DataGenerators.hpp>
 #include <core/FileUtils.hpp>
 #include <core/TestHelpers.hpp>
+#include <filereader/BufferView.hpp>
 #include <filereader/Standard.hpp>
 #include <indexed_bzip2/BZ2Reader.hpp>
+#include <indexed_bzip2/IndexFileFormat.hpp>
+
+#include "Bzip2ReaderTests.hpp"
+#include "Bzip2TestHelpers.hpp"
 
 
 using namespace rapidgzip;
 using namespace indexed_bzip2;
+using namespace bzip2_test;
 
 
-void
-testSimpleOpenAndClose( const std::string& bz2File )
+struct SerialReaderPolicy
 {
-    const auto t0 = std::chrono::high_resolution_clock::now();
+    using Reader = BZ2Reader;
+
+    static constexpr bool SUPPORTS_NON_SEEKABLE{ true };
+
+    static std::unique_ptr<Reader>
+    make( std::unique_ptr<FileReader> file,
+          size_t )
     {
-        BZ2Reader encodedFile( std::make_unique<StandardFileReader>( bz2File ) );
-        const auto t1 = std::chrono::high_resolution_clock::now();
-        const auto dt = std::chrono::duration_cast<std::chrono::duration<double> >( t1 - t0 ).count();
-        REQUIRE( dt < 1 );
+        return std::make_unique<Reader>( std::move( file ) );
     }
-    const auto t1 = std::chrono::high_resolution_clock::now();
-    const auto dt = std::chrono::duration_cast<std::chrono::duration<double> >( t1 - t0 ).count();
-    REQUIRE( dt < 1 );
-}
+
+    static void
+    joinThreads( Reader& )
+    {}
+};
 
 
 void
-testSeek( size_t                            decodedFileSize,
-          std::ifstream&                    decodedFile,
-          const std::unique_ptr<BZ2Reader>& encodedFile,
-          long long int                     offset,
-          int                               origin = SEEK_SET )
+testNonSeekableCompleteStream( const std::string& encodedTestFilePath,
+                               const std::string& decodedTestFilePath )
 {
-    std::cerr << "Seek to " << offset << "\n";
+    BZ2Reader reader( std::make_unique<NonSeekableFileReader>( readFile<std::vector<char> >( encodedTestFilePath ) ) );
 
-    /**
-     * Clear fail bit in order to seek back.
-     * When using read to read the number of bytes the file has, then no eof bit is set.
-     * As soon as you request one more byte than the file contains, both, the failbit and eofbit are set
-     * but only the eofbit will be cleared by seekg since C++11.
-     * @see https://en.cppreference.com/w/cpp/io/basic_istream/seekg
-     * > Before doing anything else, seekg clears eofbit. (since C++11)
-     */
-    if ( decodedFile.fail() ) {
-        decodedFile.clear();
-    }
-    decodedFile.seekg( offset, toSeekdir( origin ) );
-    const auto newSeekPosDecoded = static_cast<long long int>( decodedFile.tellg() );
-    const auto newSeekPosEncoded = static_cast<long long int>( encodedFile->seek( offset, origin ) );
-
-    /* Wanted differing behavior between std::ifstream and BZ2Reader. */
-    REQUIRE_EQUAL( std::min<long long int>( newSeekPosDecoded, decodedFileSize ), newSeekPosEncoded );
-    REQUIRE_EQUAL( std::min<long long int>( decodedFile.tellg(), decodedFileSize ),
-                   static_cast<long long int>( encodedFile->tell() ) );
-
-    /* Beware! eof behavior is different. std:ifstream requires to read more than the file contents
-     * for EOF to be reached while BZ2Reader only required to read more than >or equal< the file
-     * size of bytes. Furthermore, seeking beyond the file does not set EOF in std::ifstream but does
-     * set EOF in BZ2Reader! */
-    //REQUIRE_EQUAL( decodedFile.eof(), encodedFile->eof() );
-}
-
-
-void
-testRead( std::ifstream&                    decodedFile,
-          const std::unique_ptr<BZ2Reader>& encodedFile,
-          size_t                            nBytesToRead )
-{
-    std::cerr << "Read " << nBytesToRead << "B from " << encodedFile->tell() << "\n";
-
-    std::vector<char> decodedBuffer( nBytesToRead, 11 );
-    std::vector<char> encodedBuffer( nBytesToRead, 22 );
-
-    if ( !encodedFile->eof() ) {
-        REQUIRE_EQUAL( static_cast<size_t>( decodedFile.tellg() ), encodedFile->tell() );
-    }
-
-    /* Why doesn't the ifstream has a similar return specifying the number of read bytes?! */
-    decodedFile.read( decodedBuffer.data(), static_cast<std::streamsize>( nBytesToRead ) );
-    const auto nBytesReadDecoded = decodedFile.gcount();
-
-    const auto nBytesReadEncoded = encodedFile->read( -1, encodedBuffer.data(), nBytesToRead );
-
-    REQUIRE_EQUAL( static_cast<size_t>( nBytesReadDecoded ), nBytesReadEncoded );
-
-    decodedBuffer.resize( nBytesReadDecoded );
-    encodedBuffer.resize( nBytesReadEncoded );
-
-    /* Encountering eof during read also sets fail bit meaning tellg will return -1! */
-    if ( !decodedFile.eof() ) {
-        REQUIRE_EQUAL( static_cast<long long int>( decodedFile.tellg() ),
-                       static_cast<long long int>( encodedFile->tell() ) );
-    }
-    REQUIRE_EQUAL( decodedFile.eof(), encodedFile->eof() );
-
-    /* Avoid REQUIRE_EQUAL in order to avoid printing huge binary buffers out. */
-    size_t equalElements = 0;
-    size_t firstInequal = std::numeric_limits<long int>::max();
-    for ( size_t i = 0; i < std::min( decodedBuffer.size(), encodedBuffer.size() ); ++i ) {
-        if ( decodedBuffer[i] == encodedBuffer[i] ) {
-            ++equalElements;
-        } else {
-            firstInequal = std::min( firstInequal, i );
+    std::vector<char> decoded;
+    std::array<char, 4_Ki> buffer{};
+    while ( true ) {
+        const auto nBytesRead = reader.read( -1, buffer.data(), buffer.size() );
+        if ( nBytesRead == 0 ) {
+            break;
         }
+        decoded.insert( decoded.end(), buffer.data(), buffer.data() + nBytesRead );
     }
-    REQUIRE_EQUAL( equalElements, std::min( decodedBuffer.size(), encodedBuffer.size() ) );
 
-    if ( equalElements != std::min( decodedBuffer.size(), encodedBuffer.size() ) ) {
-        std::cerr << "First inequal element at " << firstInequal << "\n";
+    REQUIRE( decoded == readFile<std::vector<char> >( decodedTestFilePath ) );
+}
+
+
+void
+createUniformByteFile( const std::string& path,
+                       const size_t       size )
+{
+    std::ofstream file( path, std::ios_base::out | std::ios_base::binary );
+    std::mt19937 engine( 0x5EED1234U );
+    std::array<char, 4_Ki> buffer{};
+    for ( size_t nBytesWritten = 0; nBytesWritten < size; ) {
+        for ( auto& value : buffer ) {
+            value = static_cast<char>( engine() & 0xFFU );
+        }
+        const auto nBytesToWrite = std::min( buffer.size(), size - nBytesWritten );
+        file.write( buffer.data(), static_cast<std::streamsize>( nBytesToWrite ) );
+        nBytesWritten += nBytesToWrite;
+    }
+    REQUIRE( file.good() );
+}
+
+
+void
+testAllSymbolKernels( const std::string& decodedPath,
+                      const std::string& encodedPath )
+{
+    const auto expected = readFile<std::vector<char> >( decodedPath );
+
+    for ( const auto kernel : bzip2_test::supportedSymbolKernels() ) {
+        const bzip2_test::ScopedSymbolKernel kernelScope{ kernel };
+        BZ2Reader reader( std::make_unique<StandardFileReader>( encodedPath ) );
+        REQUIRE( bzip2_test::readAll( reader ) == expected );
     }
 }
 
 
-/**
- * Tests are in such a way that seeking and reading are mirrored on the BZ2Reader file and the decoded file.
- * Then all read results can be checked against each other. Same for the result of tell.
- */
 void
-testDecodingBz2ForFirstTime( const std::string& decodedTestFilePath,
-                             const std::string& encodedTestFilePath )
+testAllByteValuesAllSymbolKernels( const std::string& decodedPath,
+                                   const std::string& encodedPath )
 {
-    size_t decodedFileSize = fileSize( decodedTestFilePath );
-    std::cerr << "Decoded file size: " << decodedFileSize << "\n";
-
-    std::ifstream decodedFile( decodedTestFilePath, std::ios_base::in | std::ios_base::binary );
-    auto encodedFile = std::make_unique<BZ2Reader>( std::make_unique<StandardFileReader>( encodedTestFilePath ) );
-
-    const auto seek =
-        [&] ( long long int offset,
-              int           origin = SEEK_SET )
-        { testSeek( decodedFileSize, decodedFile, encodedFile, offset, origin ); };
-
-    const auto read = [&] ( size_t nBytesToRead ) { testRead( decodedFile, encodedFile, nBytesToRead ); };
-
-    /* Try some subsequent small reads. */
-    read( 1 );
-    read( 0 );
-    read( 1 );
-    read( 2 );
-    read( 10 );
-    read( 100 );
-    read( 256 );
-
-    /* Try some subsequent reads over bz2 block boundaries. */
-    read( 5_Mi );
-    read( 7_Mi );
-    read( 1_Ki );
-
-    /* Try reading over the end of the file. */
-    read( 128_Mi );
-
-    /* Try out seeking. */
-    seek( 0 );
-    seek( 1 );
-    seek( 2 );
-    seek( 2 );
-    seek( 4 );
-    seek( 256 );
-    seek( 3_Mi );
-
-    /* Seek after end of file */
-    seek( static_cast<long long int>( decodedFileSize ) + 1000 );
-
-    REQUIRE( encodedFile->blockOffsetsComplete() );
-    REQUIRE_EQUAL( decodedFileSize, encodedFile->size().value() );
-
-    /* Seek back and forth */
-    seek( 10'000 );
-    seek( 50'000 );
-    seek( 10'000 );
-    seek( 40'000 );
-
-    /* Seek and read */
-    seek( 0 );
-    read( 1 );
-
-    seek( 1 );
-    read( 1 );
-
-    seek( 2 );
-    read( 2 );
-
-    seek( 256 );
-    read( 2 );
-
-    seek( 256 );
-    read( 1_Ki );
-
-    seek( 2_Mi + 432 );
-    read( 12345 );
-
-    seek( 1_Mi - 432 );
-    read( 432 );
-
-    /* Try reading 1B before the end of file */
-    seek( static_cast<long long int>( decodedFileSize ) - 4 );
-    for ( int i = 0; i < 5; ++i ) {
-        read( 1 );
+    const auto expected = readFile<std::vector<char> >( decodedPath );
+    std::array<bool, 256> seen{};
+    for ( const auto value : expected ) {
+        seen[static_cast<uint8_t>( value )] = true;
     }
+    /* A small alphabet cannot reach deep Move-to-Front positions >= 32 in the SIMD kernels. */
+    REQUIRE( std::find( seen.begin(), seen.end(), false ) == seen.end() );
 
-    std::cerr << "Test block offset loading\n";
-    const auto blockOffsets = encodedFile->blockOffsets();
-    encodedFile->setBlockOffsets( blockOffsets );
-
-    std::cerr << "Try reading 1B before the end of file\n";
-    seek( static_cast<long long int>( decodedFileSize ) - 4 );
-    read( decodedFileSize + 1000 );
-
-    std::cerr << "Test block offset loading\n";
-    decodedFile.clear();
-    decodedFile.seekg( 0 );
-    encodedFile = std::make_unique<BZ2Reader>( std::make_unique<StandardFileReader>( encodedTestFilePath ) );
-    encodedFile->setBlockOffsets( blockOffsets );
-
-    std::cerr << "Try reading 1B before the end of file\n";
-    seek( static_cast<long long int>( decodedFileSize ) - 4 );
-    for ( int i = 0; i < 5; ++i ) {
-        read( 1 );
-    }
-
-    std::cerr << "Test block offset loading\n";
-    decodedFile.clear();
-    decodedFile.seekg( 0 );
-    encodedFile = std::make_unique<BZ2Reader>( std::make_unique<StandardFileReader>( encodedTestFilePath ) );
-    encodedFile->setBlockOffsets( blockOffsets );
-
-    std::cerr << "Try reading 1B before the end of file\n";
-    seek( static_cast<long long int>( decodedFileSize ) - 4 );
-    read( decodedFileSize + 1000 );
-
-    std::cerr << "Test block offset loading after partial reading\n";
-    decodedFile.clear();
-    decodedFile.seekg( 0 );
-    encodedFile = std::make_unique<BZ2Reader>( std::make_unique<StandardFileReader>( encodedTestFilePath ) );
-    read( 4 );
-    encodedFile->setBlockOffsets( blockOffsets );
-
-    std::cerr << "Try reading 1B before the end of file\n";
-    seek( static_cast<long long int>( decodedFileSize ) - 4 );
-    read( decodedFileSize + 1000 );
+    testAllSymbolKernels( decodedPath, encodedPath );
 }
 
 
@@ -257,7 +125,7 @@ void
 testSeekBeforeOffsetCompletion( const std::string& decodedTestFilePath,
                                 const std::string& encodedTestFilePath )
 {
-    size_t decodedFileSize = fileSize( decodedTestFilePath );
+    const auto decodedFileSize = std::filesystem::file_size( decodedTestFilePath );
     std::cerr << "Decoded file size: " << decodedFileSize << "\n";
 
     const auto blockOffsets =
@@ -269,9 +137,11 @@ testSeekBeforeOffsetCompletion( const std::string& decodedTestFilePath,
     const auto seek =
         [&] ( long long int offset,
               int           origin = SEEK_SET )
-        { testSeek( decodedFileSize, decodedFile, encodedFile, offset, origin ); };
+        { bzip2_test::testSeek( decodedFileSize, decodedFile, encodedFile, offset, origin ); };
 
-    const auto read = [&] ( size_t nBytesToRead ) { testRead( decodedFile, encodedFile, nBytesToRead ); };
+    const auto read =
+        [&] ( size_t nBytesToRead )
+        { bzip2_test::testRead( decodedFile, encodedFile, nBytesToRead ); };
 
     /* Read a bit because having a non-zero decoded count is a prerequisite to trigger a possible bug. */
     REQUIRE( encodedFile->availableBlockOffsets().empty() );
@@ -281,8 +151,8 @@ testSeekBeforeOffsetCompletion( const std::string& decodedTestFilePath,
     for ( const auto& [encodedOffset, decodedOffset] : encodedFile->availableBlockOffsets() ) {
         std::cerr << "  " << encodedOffset << " b -> " << decodedOffset << " B\n";
     }
-    const std::map<size_t, size_t> onlyFirstBlock = { { 32, 0 } };
-    REQUIRE( encodedFile->availableBlockOffsets() == onlyFirstBlock );
+    /* Like ParallelBZ2Reader, a block is added only after it has been fully decoded. */
+    REQUIRE( encodedFile->availableBlockOffsets().empty() );
     /* Seek back, which triggers redecoding parts leading to the internal variable being incremented. */
     seek( 0 );
     read( 20'000 );
@@ -294,31 +164,175 @@ testSeekBeforeOffsetCompletion( const std::string& decodedTestFilePath,
 }
 
 
+void
+testCompiledSymbolKernelSupport()
+{
+#if LIBRAPIDARCHIVE_COMPILE_X86_64_SIMD_KERNELS
+    /* The support predicates must agree with the compiled kernels and the runtime CPU. A guard with a
+     * misspelled or missing macro silently disables SIMD dispatch because the portable fallback is correct. */
+    if ( __builtin_cpu_supports( "sse4.1" ) ) {
+        REQUIRE( rapidgzip::simd::bzip2SymbolDecoder::isSupported( bzip2::SymbolKernel::SSE41 ) );
+    }
+    if ( __builtin_cpu_supports( "avx2" ) ) {
+        REQUIRE( rapidgzip::simd::bzip2SymbolDecoder::isSupported( bzip2::SymbolKernel::AVX2 ) );
+    }
+    if ( ( __builtin_cpu_supports( "avx512f" ) != 0 )
+         && ( __builtin_cpu_supports( "avx512bw" ) != 0 )
+         && ( __builtin_cpu_supports( "avx512vbmi" ) != 0 ) ) {
+        REQUIRE( rapidgzip::simd::bzip2SymbolDecoder::isSupported( bzip2::SymbolKernel::AVX512 ) );
+    }
+#endif
+}
+
+
+void
+testLastToFirstMappingKernels()
+{
+    /* Deterministic run records, including runs longer than the 8- and 16-entry vector stores. */
+    std::vector<uint8_t> records;
+    size_t totalSize = 0;
+    for ( size_t i = 0; i < 4000 && totalSize < 800000; ++i ) {
+        const auto count = static_cast<uint8_t>( 1 + ( i * 13 ) % 255 );
+        records.push_back( static_cast<uint8_t>( ( i * 37 ) % 256 ) );
+        records.push_back( count );
+        totalSize += count;
+    }
+    const auto recordCount = records.size() / 2;
+
+    const auto reference =
+        [&] ( const auto& function )
+        {
+            std::vector<uint32_t> mapping( bzip2::LAST_TO_FIRST_MAPPING_SIZE );
+            std::array<uint32_t, 256> byteCounts{};
+            const auto size = function( records.data(), recordCount, mapping.data(), byteCounts );
+            return std::make_tuple( size, mapping, byteCounts );
+        };
+
+    const auto referenceResult = reference( bzip2::createLastToFirstMappingPortable );
+    const auto referenceSize = std::get<0>( referenceResult );
+    const auto& referenceMapping = std::get<1>( referenceResult );
+    const auto& referenceCounts = std::get<2>( referenceResult );
+    REQUIRE_EQUAL( referenceSize, totalSize );
+
+    [[maybe_unused]] const auto compare =
+        [&] ( const auto& function )
+        {
+            std::vector<uint32_t> mapping( bzip2::LAST_TO_FIRST_MAPPING_SIZE );
+            std::array<uint32_t, 256> byteCounts{};
+            const auto size = function( records.data(), recordCount, mapping.data(), byteCounts );
+            REQUIRE_EQUAL( size, referenceSize );
+            REQUIRE( byteCounts == referenceCounts );
+            REQUIRE( std::equal( mapping.begin(), mapping.begin() + size, referenceMapping.begin() ) );
+        };
+
+#if LIBRAPIDARCHIVE_COMPILE_X86_64_SIMD_KERNELS
+    compare( bzip2::createLastToFirstMappingSSE2 );
+    if ( __builtin_cpu_supports( "avx2" ) ) {
+        compare( bzip2::createLastToFirstMappingAVX2 );
+    }
+    if ( __builtin_cpu_supports( "avx512f" ) ) {
+        compare( bzip2::createLastToFirstMappingAVX512 );
+    }
+#endif
+#if LIBRAPIDARCHIVE_COMPILE_NEON_KERNELS && defined( __BYTE_ORDER__ ) \
+    && ( __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ )
+    compare( bzip2::createLastToFirstMappingNEON );
+#endif
+}
+
+
+void
+testExactSizeReadNeedsExtraReadForStreamCRC()
+{
+    /* The serial reader parses the EOS block, and therefore verifies the stream CRC, only on the read after
+     * the last data byte. Reading exactly size() bytes verifies every block CRC but not the stream CRC. */
+    auto corrupted = bzip2_test::SINGLE_BYTE_COMPRESSED_STREAM;
+    bzip2_test::corruptStreamCRC( corrupted );
+
+    BZ2Reader reader( std::make_unique<BufferViewFileReader>( corrupted ) );
+    std::array<char, 1> buffer{};
+    REQUIRE_EQUAL( reader.read( buffer.data(), buffer.size() ), size_t( 1 ) );
+    REQUIRE_EQUAL( buffer[0], 'A' );
+
+    bzip2_test::requireStreamCRCError( bzip2_test::readToEndAndCaptureMessage( reader ) );
+}
+
+
 int
 main()
 {
+    testNonSeekableEmptyInput<SerialReaderPolicy>( 0 );
+    testCompiledSymbolKernelSupport();
+    testLastToFirstMappingKernels();
+    testExactSizeReadNeedsExtraReadForStreamCRC();
+
     const auto tmpFolder = createTemporaryDirectory( "indexed_bzip2.testBZ2Reader" );
 
     const auto decodedTestFilePath = tmpFolder.path() / "decoded";
     createRandomTextFile( decodedTestFilePath.string(), 2_Mi );
 
-    const auto command = "bzip2 -k -- '" + decodedTestFilePath.string() + "'";
-    const auto returnCode = std::system( command.c_str() );
-    if ( returnCode != 0 ) {
-        std::cerr << "Failed to compress sample file\n";
-        return 1;
-    }
     const auto encodedTestFilePath = tmpFolder.path() / "encoded-sample.bz2";
-    std::filesystem::rename( tmpFolder.path() / "decoded.bz2", encodedTestFilePath );
+    bzip2_test::compressFile( decodedTestFilePath, encodedTestFilePath );
+
+    const auto zerosDecodedPath = tmpFolder.path() / "zeros";
+    {
+        std::ofstream zerosFile( zerosDecodedPath, std::ios_base::out | std::ios_base::binary );
+        const std::array<char, 4_Ki> zeros{};
+        for ( size_t i = 0; i < 512; ++i ) {
+            zerosFile.write( zeros.data(), zeros.size() );
+        }
+    }
+    const auto zerosEncodedPath = tmpFolder.path() / "zeros.bz2";
+    bzip2_test::compressFile( zerosDecodedPath, zerosEncodedPath );
+
+    const auto uniformDecodedPath = tmpFolder.path() / "uniform-bytes";
+    createUniformByteFile( uniformDecodedPath.string(), 2_Mi );
+    const auto uniformEncodedPath = tmpFolder.path() / "uniform-bytes.bz2";
+    bzip2_test::compressFile( uniformDecodedPath, uniformEncodedPath );
+
+    constexpr auto parallelization = size_t{ 0 };
 
     try
     {
-        testSimpleOpenAndClose( encodedTestFilePath.string() );
+        testSimpleOpenAndClose<SerialReaderPolicy>( encodedTestFilePath.string(), parallelization );
+        testNonSeekableCompleteStream( encodedTestFilePath.string(), decodedTestFilePath.string() );
+        testAllSymbolKernels( decodedTestFilePath.string(), encodedTestFilePath.string() );
+        testAllSymbolKernels( zerosDecodedPath.string(), zerosEncodedPath.string() );
+        testAllByteValuesAllSymbolKernels( uniformDecodedPath.string(), uniformEncodedPath.string() );
 
-        testDecodingBz2ForFirstTime( decodedTestFilePath.string(), encodedTestFilePath.string() );
+        testEmptyAndTruncatedInputs<SerialReaderPolicy>( encodedTestFilePath.string(), parallelization );
+        testSeekBeyondDecodedSize<SerialReaderPolicy>( parallelization );
+        testRunLengthOverflow<SerialReaderPolicy>( parallelization );
+        testOversizedCodeLength<SerialReaderPolicy>( parallelization );
+        testInvalidBlockOffsetsLeaveReaderUsable<SerialReaderPolicy>( encodedTestFilePath.string(),
+                                                                      parallelization );
+        testSingleBlockCRCs<SerialReaderPolicy>( parallelization );
+        testMultiBlockCRCVerification<SerialReaderPolicy>(
+            decodedTestFilePath.string(), encodedTestFilePath.string(), parallelization );
+        testImportedIndexVerifiesStreamCRC<SerialReaderPolicy>( parallelization );
+        testImportedOffsetsVerifyStreamCRC<SerialReaderPolicy>(
+            decodedTestFilePath.string(), encodedTestFilePath.string(), parallelization );
+        testImportedDecodedSizesAreValidated<SerialReaderPolicy>( encodedTestFilePath.string(), parallelization );
+        testStreamCRCVerificationAfterSeekToStart<SerialReaderPolicy>(
+            decodedTestFilePath.string(), encodedTestFilePath.string(), parallelization );
+        testConcatenatedStreamCRCVerification<SerialReaderPolicy>(
+            decodedTestFilePath.string(), encodedTestFilePath.string(), parallelization );
+        testRejectsIndexForFirstConcatenatedStream<SerialReaderPolicy>(
+            encodedTestFilePath.string(), parallelization );
+
+        testDecodingBz2ForFirstTime<SerialReaderPolicy>(
+            decodedTestFilePath.string(), encodedTestFilePath.string(), parallelization );
 
         /* This test works because any seeking back triggers the completion of the block offset map! */
         testSeekBeforeOffsetCompletion( decodedTestFilePath.string(), encodedTestFilePath.string() );
+        testIndexImportExport<SerialReaderPolicy>(
+            decodedTestFilePath.string(), encodedTestFilePath.string(), parallelization );
+        testOverlongIndexLineIsRejected();
+        testIncompleteIndexIsRejected<SerialReaderPolicy>( encodedTestFilePath.string(), parallelization );
+        testLegacyIndexWithoutSentinelIsAccepted<SerialReaderPolicy>(
+            decodedTestFilePath.string(), encodedTestFilePath.string(), parallelization );
+        testConcatenatedStreams<SerialReaderPolicy>(
+            decodedTestFilePath.string(), encodedTestFilePath.string(), parallelization );
     } catch ( const std::exception& exception ) {
         /* Note that the destructor for TemporaryDirectory might not be called for uncaught exceptions!
          * @see https://stackoverflow.com/questions/222175/why-destructor-is-not-called-on-exception */

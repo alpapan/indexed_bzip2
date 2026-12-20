@@ -1,5 +1,8 @@
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -7,11 +10,13 @@
 #include <utility>
 #include <vector>
 
+#include <core/AffinityHelpers.hpp>
 #include <core/ParallelBitStringFinder.hpp>
 #include <core/FileUtils.hpp>
 #include <core/common.hpp>
 #include <core/TestHelpers.hpp>
 #include <filereader/Buffered.hpp>
+#include <filereader/BufferView.hpp>
 #include <filereader/Standard.hpp>
 
 
@@ -27,11 +32,11 @@ testBitStringFinder( TemplatedBitStringFinder&& bitStringFinder,
      * and never will require that many matches, so somethings must have gone wrong */
     std::vector<size_t> matches;
     while ( true ) {
-        matches.push_back( bitStringFinder.find() );
-        if ( matches.back() == std::numeric_limits<size_t>::max() ) {
-            matches.pop_back();
+        const auto match = bitStringFinder.find();
+        if ( !match ) {
             break;
         }
+        matches.push_back( static_cast<size_t>( *match ) );
     }
 
     ++gnTests;
@@ -58,15 +63,11 @@ testBitStringFinder( uint64_t                          bitStringToFind,
     std::cerr << "Test finding bit string 0x" << std::hex << bitStringToFind << std::dec
               << " of size " << static_cast<int>( bitStringSize ) << " in buffer of size " << buffer.size() << " B\n";
 
-    auto const * const rawBuffer = reinterpret_cast<const char*>( buffer.data() );
-
     for ( size_t parallelization = 1; parallelization <= std::thread::hardware_concurrency(); parallelization *= 2 )
     {
         /* test the version working on an input buffer */
-        ParallelBitStringFinder<bitStringSize> bitStringFinder( rawBuffer,
-                                                                buffer.size(),
-                                                                bitStringToFind,
-                                                                parallelization );
+        ParallelBitStringFinder<bitStringSize> bitStringFinder(
+            std::make_unique<BufferViewFileReader>( buffer ), bitStringToFind, parallelization );
         if ( !testBitStringFinder( std::move( bitStringFinder ), stringPositions ) ) {
             std::cerr << "Version working on input buffer failed!\n";
         }
@@ -116,7 +117,8 @@ testSingleBitAtChunkBoundary()
          * because of the minimum chunk size. */
         std::vector<char> buffer( 16000, '\0' );
         reinterpret_cast<uint8_t&>( buffer[bitPosition / 8] ) = 1U << ( 7 - ( bitPosition % 8 ) );
-        ParallelBitStringFinder<1> bitStringFinder( buffer.data(), buffer.size(), 0x01, 8 );
+        ParallelBitStringFinder<1> bitStringFinder(
+            std::make_unique<BufferViewFileReader>( buffer ), 0x01, 8 );
         if ( !testBitStringFinder( std::move( bitStringFinder ), { bitPosition } ) ) {
             std::cerr << "ParallelBitStringFinder failed for buffer sized " << buffer.size() << " with single bit "
                       << "at offset " << bitPosition << " b!\n";
@@ -171,9 +173,100 @@ testSingleByteAtFileBufferBoundary()
 }
 
 
+/**
+ * A restarted finder must not wait on a future whose queued task was dropped by ThreadPool::stop().
+ * Use a magic string at every large subchunk start so that find() returns after the first subchunk while
+ * the other subchunk scans are still queued or running. On Linux, pinning the test thread to two CPUs makes
+ * this deterministic because the spawned workers inherit the affinity mask, so they cannot drain the queue
+ * before stopThreads() is called.
+ */
+void
+testStopAndRestart()
+{
+    constexpr uint8_t BIT_STRING_SIZE = 48;
+    constexpr uint64_t MAGIC = 0x314159265359ULL;
+    constexpr size_t SUB_CHUNK_SIZE = 4_Mi;
+    constexpr size_t PARALLELIZATION = 16;
+    constexpr std::array<unsigned char, 6> MAGIC_BYTES = { 0x31, 0x41, 0x59, 0x26, 0x53, 0x59 };
+
+#ifdef __linux__
+    const auto maskSize = getRequiredBitMaskSize();
+    const auto cpuSetSize = CPU_ALLOC_SIZE( maskSize );
+    auto* const originalAffinity = CPU_ALLOC( maskSize );
+    auto* const testAffinity = CPU_ALLOC( maskSize );
+    if ( ( originalAffinity == nullptr ) || ( testAffinity == nullptr )
+         || ( sched_getaffinity( 0, cpuSetSize, originalAffinity ) != 0 ) ) {
+        CPU_FREE( originalAffinity );
+        CPU_FREE( testAffinity );
+        std::cerr << "[SKIP] testStopAndRestart: Cannot query the current CPU affinity.\n";
+        return;
+    }
+    Finally freeAffinityMasks(
+        [&] () {
+            CPU_FREE( originalAffinity );
+            CPU_FREE( testAffinity );
+        } );
+
+    CPU_ZERO_S( cpuSetSize, testAffinity );
+    size_t selectedCpus = 0;
+    for ( int cpu = 0; ( cpu < static_cast<int>( maskSize ) ) && ( selectedCpus < 2 ); ++cpu ) {
+        if ( CPU_ISSET_S( cpu, cpuSetSize, originalAffinity ) ) {
+            CPU_SET_S( cpu, cpuSetSize, testAffinity );
+            ++selectedCpus;
+        }
+    }
+    const bool pinned = ( selectedCpus >= 2 ) && ( sched_setaffinity( 0, cpuSetSize, testAffinity ) == 0 );
+    if ( !pinned ) {
+        std::cerr << "[SKIP] testStopAndRestart: Pinning to two CPUs is not available.\n";
+        return;
+    }
+    Finally restoreAffinity( [&] () { sched_setaffinity( 0, cpuSetSize, originalAffinity ); } );
+#else
+    std::cerr << "[SKIP] testStopAndRestart: CPU affinity pinning is only implemented on Linux.\n";
+    return;
+#endif
+
+    std::vector<char> buffer( PARALLELIZATION * SUB_CHUNK_SIZE, '\0' );
+    for ( size_t i = 0; i < PARALLELIZATION; ++i ) {
+        std::memcpy( buffer.data() + i * SUB_CHUNK_SIZE, MAGIC_BYTES.data(), MAGIC_BYTES.size() );
+    }
+
+    for ( size_t iteration = 0; iteration < 5; ++iteration ) {
+        ParallelBitStringFinder<BIT_STRING_SIZE> finder(
+            std::make_unique<BufferViewFileReader>( buffer ), MAGIC, PARALLELIZATION, 0, buffer.size() );
+        const auto first = finder.find();
+        REQUIRE( first.has_value() );
+        finder.stopThreads();
+
+        /* Before the fix this waited forever on a future whose subchunk task was never run. */
+        size_t matchCount = first.has_value() ? 1 : 0;
+        while ( finder.find() ) {
+            ++matchCount;
+        }
+        REQUIRE_EQUAL( matchCount, PARALLELIZATION );
+    }
+}
+
+
+void
+testZeroParallelizationUsesAutomaticWorkers()
+{
+    const std::vector<char> buffer{ 0, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59 };
+    ParallelBitStringFinder<48> finder(
+        std::make_unique<BufferViewFileReader>( buffer ), 0x314159265359ULL, /* parallelization */ 0 );
+    const auto match = finder.find();
+    REQUIRE( match.has_value() );
+    if ( match ) {
+        REQUIRE_EQUAL( *match, 8U );
+    }
+}
+
+
 int
 main()
 {
+    REQUIRE( availablePhysicalCores() >= 1 );
+    REQUIRE( availablePhysicalCores() <= std::max( 1U, availableCores() ) );
 #ifndef SHORT_TESTS
     /* These tests take too long because the buffer is too large. */
     testSingleByteAtFileBufferBoundary();
@@ -181,6 +274,9 @@ main()
 #endif
 
     //testSingleBitAtChunkBoundary();
+
+    testStopAndRestart();
+    testZeroParallelizationUsesAutomaticWorkers();
 
     /* 0-size bit strings to find arguably makes no sense to test for. */
     //testBitStringFinder<0>( 0b0, {}, {} );

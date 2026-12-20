@@ -3,6 +3,8 @@
 #include <array>
 #include <cstdint>
 
+#include <core/Error.hpp>
+
 #include "definitions.hpp"
 
 
@@ -47,7 +49,7 @@ calculateDistance( uint16_t distance ) noexcept
 
 using DistanceLUT = std::array<uint16_t, 30>;
 
-[[nodiscard]] constexpr DistanceLUT
+[[nodiscard]] consteval DistanceLUT
 createDistanceLUT() noexcept
 {
     DistanceLUT result{};
@@ -61,7 +63,7 @@ createDistanceLUT() noexcept
 }
 
 
-alignas( 8 ) static constexpr DistanceLUT
+alignas( 64 ) static constexpr DistanceLUT
 distanceLUT = createDistanceLUT();
 
 
@@ -79,7 +81,7 @@ calculateLength( uint16_t code ) noexcept
 
 using LengthLUT = std::array<uint16_t, 285 - 261>;
 
-[[nodiscard]] constexpr LengthLUT
+[[nodiscard]] consteval LengthLUT
 createLengthLUT() noexcept
 {
     LengthLUT result{};
@@ -90,7 +92,7 @@ createLengthLUT() noexcept
 }
 
 
-alignas( 8 ) static constexpr LengthLUT
+alignas( 64 ) static constexpr LengthLUT
 lengthLUT = createLengthLUT();
 
 
@@ -104,7 +106,7 @@ getLength( uint16_t         code,
     if ( code < 285 ) {
         code -= 261;
         const auto extraBits = code / 4;
-        return calculateLength( code ) + bitReader.read( extraBits );
+        return static_cast<uint16_t>( calculateLength( code ) + bitReader.read( extraBits ) );
     }
     if ( code == 285 ) {
         return 258;
@@ -132,12 +134,12 @@ getDistance( CompressionType              compressionType,
     uint16_t distance = 0;
     if ( compressionType == CompressionType::FIXED_HUFFMAN ) {
         distance = reverseBits( static_cast<uint8_t>( bitReader.read<5>() ) ) >> 3U;
-        if ( UNLIKELY( distance >= MAX_DISTANCE_SYMBOL_COUNT ) ) [[unlikely]] {
+        if ( distance >= MAX_DISTANCE_SYMBOL_COUNT ) [[unlikely]] {
             return { 0, Error::EXCEEDED_DISTANCE_RANGE };
         }
     } else {
         const auto decodedDistance = distanceHC.decode( bitReader );
-        if ( UNLIKELY( !decodedDistance ) ) [[unlikely]] {
+        if ( !decodedDistance ) [[unlikely]] {
             return { 0, Error::INVALID_HUFFMAN_CODE };
         }
         distance = static_cast<uint16_t>( *decodedDistance );
