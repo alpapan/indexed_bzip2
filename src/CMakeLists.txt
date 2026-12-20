@@ -2,7 +2,7 @@
 if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/cxxopts/include/cxxopts.hpp OR
    NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/zlib-ng/inflate.h OR
    NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/libsais/src/libsais.c OR
-   NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/rpmalloc/rpmalloc.h)
+   NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/rpmalloc/rpmalloc/rpmalloc.h)
     find_package(Git REQUIRED)
 
     execute_process(
